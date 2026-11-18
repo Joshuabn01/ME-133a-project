@@ -3,10 +3,16 @@
 <package format="3">
   <name>me133a_project</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description> ME133a Space-Based Robotic Catching Arm </description>
   <maintainer email="ubuntu@todo.todo">ubuntu</maintainer>
   <license>TODO: License declaration</license>
 
+  <!-- ROS 2 dependencies -->
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+
+  <!-- Testing dependencies -->
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
   <test_depend>ament_pep257</test_depend>

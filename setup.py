@@ -24,6 +24,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'rod_motion = me133a_project.rod_motion:main',
         ],
     },
 )
