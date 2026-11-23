@@ -1,0 +1,630 @@
+<?xml version="1.0" ?>
+
+<!-- URDF Created from information in the following Paper:
+
+Nguyen, Phung Khac, and Peter C. Hughes. "Teleoperation: from the space shuttle to the space station." Progress in astronautics and aeronautics 161 (1994): 353-353.
+
+Original note: the link CoM locations were set to zero (at each joint) because the
+inertia tensor was taken as defined with respect to the link frame.
+-->
+
+
+<robot name="Canadarm2">
+  <!-- World frame for RViz and the kinematic chain -->
+  <link name="world"/>
+  <joint name="placement" type="fixed">
+    <parent link="world"/>
+    <child  link="Base_SSRMS"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Colors (original four kept for compatibility) -->
+  <material name="Grey">
+    <color rgba="0.2 0.2 0.2 1.0"/>
+  </material>
+  <material name="Orange">
+    <color rgba="1.0 0.423529411765 0.0392156862745 1.0"/>
+  </material>
+  <material name="Blue">
+    <color rgba="0.5 0.7 1.0 1.0"/>
+  </material>
+  <material name="Red">
+    <color rgba="1 0 0 1.0"/>
+  </material>
+  <!-- Flight-hardware look -->
+  <material name="BoomWhite">
+    <color rgba="0.93 0.93 0.91 1.0"/>
+  </material>
+  <material name="JointGrey">
+    <color rgba="0.72 0.74 0.77 1.0"/>
+  </material>
+  <material name="BandDark">
+    <color rgba="0.25 0.26 0.28 1.0"/>
+  </material>
+  <material name="Black">
+    <color rgba="0.05 0.05 0.05 1.0"/>
+  </material>
+  <material name="TrussSilver">
+    <color rgba="0.55 0.57 0.60 1.0"/>
+  </material>
+  <material name="Gold">
+    <color rgba="0.80 0.65 0.30 1.0"/>
+  </material>
+  <material name="PadRubber">
+    <color rgba="0.15 0.15 0.15 1.0"/>
+  </material>
+
+  <!-- SSRMS_Canadarm2 Dummy Base Body: station mounting panel with a grapple fixture -->
+  <link name="Base_SSRMS">
+    <!-- Station structure the arm is mounted to -->
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0"/>
+      <geometry>
+        <box size="1.5 2 1" />
+      </geometry>
+      <material name="TrussSilver"/>
+    </visual>
+    <!-- Insulation blanket face -->
+    <visual>
+      <origin rpy="0 0 0" xyz="0.74 0 0"/>
+      <geometry>
+        <box size="0.02 1.9 0.9" />
+      </geometry>
+      <material name="Gold"/>
+    </visual>
+    <!-- Power Data Grapple Fixture (PDGF) plate the base LEE latches onto -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0.76 0 0"/>
+      <geometry>
+        <cylinder radius="0.32" length="0.04"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+  </link>
+
+  <!-- Dummy Joint Joining Base to Body B1 -->
+  <joint name="dummyBaseJoint" type="fixed">
+    <parent link="Base_SSRMS"/>
+    <child link="B1"/>
+    <!-- Rotate Frame to Match the frames on Fig. 13 in Paper -->
+    <origin rpy="3.1416 0 0" xyz="0.75 0 0"/>
+  </joint>
+
+
+  <!--Manipulator-->
+  <!-- Link 1: base Latching End Effector + roll neck -->
+  <link name="B1">
+
+    <inertial>
+      <origin rpy="0 0 0" xyz="0.67945 0 0"/>
+      <mass value="243.66"/>
+      <inertia ixx="9.336" ixy="0" ixz="0" iyy="44.413" iyz="0" izz="44.413"/>
+    </inertial>
+
+    <!-- Base LEE body -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0.5 0 0"/>
+      <geometry>
+        <cylinder radius="0.22" length="1.0"/>
+      </geometry>
+      <material name="BoomWhite"/>
+    </visual>
+    <!-- LEE mouth ring against the grapple fixture -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0.03 0 0"/>
+      <geometry>
+        <cylinder radius="0.23" length="0.06"/>
+      </geometry>
+      <material name="BandDark"/>
+    </visual>
+    <!-- Neck to the shoulder roll joint -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="1.18 0 0"/>
+      <geometry>
+        <cylinder radius="0.17" length="0.36"/>
+      </geometry>
+      <material name="BoomWhite"/>
+    </visual>
+
+  </link>
+
+  <!-- Joint 1: Shoulder Roll Joint -->
+  <joint name="Shoulder_Roll" type="revolute">
+    <parent link="B1"/>
+    <child link="B2"/>
+    <origin rpy="0 0 0" xyz="1.3589 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-4.71239" upper="4.71239" effort="2332" velocity="0.0698132"/>
+  </joint>
+
+  <!-- Link 2 -->
+  <link name="B2">
+
+    <inertial>
+      <origin rpy="0 0 0" xyz="0 0 0.3513"/>
+      <mass value="105.98"/>
+      <inertia ixx="12.19" ixy="0" ixz="0" iyy="12.13" iyz="0" izz="3.061"/>
+    </inertial>
+
+    <!-- Shoulder roll motor housing (axis x) -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.21" length="0.46"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.215" length="0.06"/>
+      </geometry>
+      <material name="BandDark"/>
+    </visual>
+    <!-- Connector to the shoulder yaw joint -->
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0.3513"/>
+      <geometry>
+        <cylinder radius="0.17" length="0.7026"/>
+      </geometry>
+      <material name="BoomWhite"/>
+    </visual>
+
+  </link>
+
+  <!-- Joint 2: Shoulder Yaw Joint -->
+  <joint name="Shoulder_Yaw" type="revolute">
+    <parent link="B2"/>
+    <child link="B3"/>
+    <origin rpy="0 0 0" xyz="0 0 0.7026"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-4.71239" upper="4.71239" effort="2332" velocity="0.0698132"/>
+  </joint>
+
+  <!-- Link 3 -->
+  <link name="B3">
+
+    <inertial>
+      <origin rpy="0 0 0" xyz="0 -0.2846 0"/>
+      <mass value="105.98"/>
+      <inertia ixx="8.088" ixy="0" ixz="0" iyy="3.061" iyz="0" izz="8.446"/>
+    </inertial>
+
+    <!-- Shoulder yaw motor housing (axis z) -->
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.21" length="0.46"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.215" length="0.06"/>
+      </geometry>
+      <material name="BandDark"/>
+    </visual>
+    <!-- Connector to the shoulder pitch joint -->
+    <visual>
+      <origin rpy="1.5708 0 0" xyz="0 -0.2846 0"/>
+      <geometry>
+        <cylinder radius="0.17" length="0.5692"/>
+      </geometry>
+      <material name="BoomWhite"/>
+    </visual>
+
+  </link>
+
+  <!-- Joint 3: Shoulder Pitch Joint -->
+  <joint name="Shoulder_Pitch" type="revolute">
+    <parent link="B3"/>
+    <child link="B4"/>
+    <origin rpy="0 0 0" xyz="0 -0.5692 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-4.71239" upper="4.71239" effort="2332" velocity="0.0698132"/>
+  </joint>
+
+  <!-- Link 4: upper boom -->
+  <link name="B4">
+
+    <inertial>
+      <origin rpy="0 0 0" xyz="3.555 0 0"/>
+      <mass value="314.88"/>
+      <inertia ixx="15.41" ixy="49.52" ixz="0" iyy="2094.71" iyz="0" izz="2103.19"/>
+    </inertial>
+
+    <!-- Shoulder pitch motor housing (axis y) -->
+    <visual>
+      <origin rpy="1.5708 0 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.21" length="0.46"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <visual>
+      <origin rpy="1.5708 0 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.215" length="0.06"/>
+      </geometry>
+      <material name="BandDark"/>
+    </visual>
+    <!-- Composite boom, 35 cm diameter -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="3.555 0 0"/>
+      <geometry>
+        <cylinder radius="0.175" length="6.7"/>
+      </geometry>
+      <material name="BoomWhite"/>
+    </visual>
+    <!-- Boom end fittings -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0.28 0 0"/>
+      <geometry>
+        <cylinder radius="0.19" length="0.14"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="6.83 0 0"/>
+      <geometry>
+        <cylinder radius="0.19" length="0.14"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <!-- Elbow offset bracket -->
+    <visual>
+      <origin rpy="1.5708 0 0" xyz="7.11 -0.2375 0"/>
+      <geometry>
+        <cylinder radius="0.17" length="0.475"/>
+      </geometry>
+      <material name="BoomWhite"/>
+    </visual>
+    <!-- Elbow camera on its mount -->
+    <visual>
+      <origin rpy="0 0 0" xyz="6.55 0 0.24"/>
+      <geometry>
+        <box size="0.10 0.10 0.10"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <visual>
+      <origin rpy="0 0 0" xyz="6.55 0 0.36"/>
+      <geometry>
+        <box size="0.30 0.18 0.16"/>
+      </geometry>
+      <material name="BandDark"/>
+    </visual>
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="6.72 0 0.36"/>
+      <geometry>
+        <cylinder radius="0.05" length="0.05"/>
+      </geometry>
+      <material name="Black"/>
+    </visual>
+
+  </link>
+
+  <!-- Joint 4: Elbow Pitch Joint -->
+  <joint name="Elbow_Pitch" type="revolute">
+    <parent link="B4"/>
+    <child link="B5"/>
+    <origin rpy="0 0 0" xyz="7.11 -0.475 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-4.71239" upper="4.71239" effort="2332" velocity="0.0698132"/>
+  </joint>
+
+  <!-- Link 5: lower boom -->
+  <link name="B5">
+
+    <inertial>
+      <origin rpy="0 0 0" xyz="3.555 0 0"/>
+      <mass value="279.2"/>
+      <inertia ixx="9.522" ixy="-39.95" ixz="0" iyy="1966.28" iyz="0" izz="1966.28"/>
+    </inertial>
+
+    <!-- Elbow pitch motor housing (axis y) -->
+    <visual>
+      <origin rpy="1.5708 0 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.21" length="0.46"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <visual>
+      <origin rpy="1.5708 0 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.215" length="0.06"/>
+      </geometry>
+      <material name="BandDark"/>
+    </visual>
+    <!-- Composite boom, 35 cm diameter -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="3.555 0 0"/>
+      <geometry>
+        <cylinder radius="0.175" length="6.7"/>
+      </geometry>
+      <material name="BoomWhite"/>
+    </visual>
+    <!-- Boom end fittings -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0.28 0 0"/>
+      <geometry>
+        <cylinder radius="0.19" length="0.14"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="6.83 0 0"/>
+      <geometry>
+        <cylinder radius="0.19" length="0.14"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+
+  </link>
+
+  <!-- Joint 5: Wrist Pitch Joint -->
+  <joint name="Wrist_Pitch" type="revolute">
+    <parent link="B5"/>
+    <child link="B6"/>
+    <origin rpy="0 0 0" xyz="7.11 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-4.71239" upper="4.71239" effort="2332" velocity="0.0698132"/>
+  </joint>
+
+  <!-- Link 6 -->
+  <link name="B6">
+
+    <inertial>
+      <origin rpy="0 0 0" xyz="0 -0.2846 0"/>
+      <mass value="105.98"/>
+      <inertia ixx="8.305" ixy="0" ixz="0" iyy="3.061" iyz="0" izz="8.0386"/>
+    </inertial>
+
+    <!-- Wrist pitch motor housing (axis y) -->
+    <visual>
+      <origin rpy="1.5708 0 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.21" length="0.46"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <visual>
+      <origin rpy="1.5708 0 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.215" length="0.06"/>
+      </geometry>
+      <material name="BandDark"/>
+    </visual>
+    <!-- Connector to the wrist yaw joint -->
+    <visual>
+      <origin rpy="1.5708 0 0" xyz="0 -0.2846 0"/>
+      <geometry>
+        <cylinder radius="0.17" length="0.5692"/>
+      </geometry>
+      <material name="BoomWhite"/>
+    </visual>
+
+  </link>
+
+  <!-- Joint 6: Wrist Yaw Joint -->
+  <joint name="Wrist_Yaw" type="revolute">
+    <parent link="B6"/>
+    <child link="B7"/>
+    <origin rpy="0 0 0" xyz="0 -0.5692 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-4.71239" upper="4.71239" effort="2332" velocity="0.0698132"/>
+  </joint>
+
+  <!-- Link 7 -->
+  <link name="B7">
+
+    <inertial>
+      <origin rpy="0 0 0" xyz="0 0 -0.3513"/>
+      <mass value="105.98"/>
+      <inertia ixx="12.13" ixy="0" ixz="0" iyy="12.13" iyz="0" izz="3.061"/>
+    </inertial>
+
+    <!-- Wrist yaw motor housing (axis z) -->
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.21" length="0.46"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.215" length="0.06"/>
+      </geometry>
+      <material name="BandDark"/>
+    </visual>
+    <!-- Connector to the wrist roll joint -->
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 -0.3513"/>
+      <geometry>
+        <cylinder radius="0.17" length="0.7026"/>
+      </geometry>
+      <material name="BoomWhite"/>
+    </visual>
+
+  </link>
+
+  <!-- Joint 7: Wrist Roll Joint -->
+  <joint name="Wrist_Roll" type="revolute">
+    <parent link="B7"/>
+    <child link="B8"/>
+    <origin rpy="0 0 0" xyz="0 0 -0.7026"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="-4.71239" upper="4.71239" effort="2332" velocity="0.0698132"/>
+  </joint>
+
+  <!-- Link 8: tip Latching End Effector -->
+  <link name="B8">
+
+    <inertial>
+      <origin rpy="0 0 0" xyz="0.67945 0 0"/>
+      <mass value="243.66"/>
+      <inertia ixx="9.336" ixy="0" ixz="0" iyy="44.41" iyz="0" izz="44.41"/>
+    </inertial>
+
+    <!-- Wrist roll motor housing (axis x) -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.21" length="0.46"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.215" length="0.06"/>
+      </geometry>
+      <material name="BandDark"/>
+    </visual>
+    <!-- Neck from the roll joint -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0.29 0 0"/>
+      <geometry>
+        <cylinder radius="0.17" length="0.12"/>
+      </geometry>
+      <material name="BoomWhite"/>
+    </visual>
+    <!-- Tip LEE body -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0.85 0 0"/>
+      <geometry>
+        <cylinder radius="0.22" length="1.0"/>
+      </geometry>
+      <material name="BoomWhite"/>
+    </visual>
+    <!-- LEE mouth ring -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="1.33 0 0"/>
+      <geometry>
+        <cylinder radius="0.23" length="0.06"/>
+      </geometry>
+      <material name="BandDark"/>
+    </visual>
+    <!-- LEE camera -->
+    <visual>
+      <origin rpy="0 0 0" xyz="1.0 0 0.29"/>
+      <geometry>
+        <box size="0.26 0.14 0.12"/>
+      </geometry>
+      <material name="BandDark"/>
+    </visual>
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="1.15 0 0.29"/>
+      <geometry>
+        <cylinder radius="0.04" length="0.04"/>
+      </geometry>
+      <material name="Black"/>
+    </visual>
+
+  </link>
+
+  <!-- Fixed End-effector Joint -->
+  <joint name="joint_ee_fixed" type="fixed">
+    <parent link="B8"/>
+    <child link="link_ee"/>
+    <origin rpy="0 0 0" xyz="1.3589 0 0"/>
+  </joint>
+
+  <!-- End-Effector: gripper palm -->
+  <link name="link_ee">
+
+    <inertial>
+      <origin rpy="0 0 0" xyz="0 0 0"/>
+      <mass value="0"/>
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0"/>
+    </inertial>
+
+    <!-- Mounting flange -->
+    <visual>
+      <origin rpy="0 1.5708 0" xyz="0.02 0 0"/>
+      <geometry>
+        <cylinder radius="0.18" length="0.04"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <!-- Palm / finger rail -->
+    <visual>
+      <origin rpy="0 0 0" xyz="0.09 0 0"/>
+      <geometry>
+        <box size="0.10 0.62 0.24"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+
+  </link>
+
+  <!-- Gripper: two fingers sliding toward each other along the palm (y).
+       Gripper_Finger is the one value to command: 0 = fully open, 0.18 = closed.
+       The right finger copies it through the mimic tag. -->
+  <joint name="Gripper_Finger" type="prismatic">
+    <parent link="link_ee"/>
+    <child  link="finger_left"/>
+    <origin rpy="0 0 0" xyz="0.14 0.26 0"/>
+    <axis xyz="0 -1 0"/>
+    <limit lower="0" upper="0.18" effort="500" velocity="0.05"/>
+  </joint>
+
+  <link name="finger_left">
+    <visual>
+      <origin rpy="0 0 0" xyz="0.20 0 0"/>
+      <geometry>
+        <box size="0.40 0.05 0.20"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <!-- Inward-facing grip pad -->
+    <visual>
+      <origin rpy="0 0 0" xyz="0.32 -0.035 0"/>
+      <geometry>
+        <box size="0.14 0.02 0.18"/>
+      </geometry>
+      <material name="PadRubber"/>
+    </visual>
+  </link>
+
+  <joint name="Gripper_Finger_Mirror" type="prismatic">
+    <parent link="link_ee"/>
+    <child  link="finger_right"/>
+    <origin rpy="0 0 0" xyz="0.14 -0.26 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="0" upper="0.18" effort="500" velocity="0.05"/>
+    <mimic joint="Gripper_Finger" multiplier="1" offset="0"/>
+  </joint>
+
+  <link name="finger_right">
+    <visual>
+      <origin rpy="0 0 0" xyz="0.20 0 0"/>
+      <geometry>
+        <box size="0.40 0.05 0.20"/>
+      </geometry>
+      <material name="JointGrey"/>
+    </visual>
+    <!-- Inward-facing grip pad -->
+    <visual>
+      <origin rpy="0 0 0" xyz="0.32 0.035 0"/>
+      <geometry>
+        <box size="0.14 0.02 0.18"/>
+      </geometry>
+      <material name="PadRubber"/>
+    </visual>
+  </link>
+
+  <!-- Grasp point between the finger pads: use 'tip' as the end of the kinematic chain -->
+  <joint name="joint_tip_fixed" type="fixed">
+    <parent link="link_ee"/>
+    <child  link="tip"/>
+    <origin rpy="0 0 0" xyz="0.46 0 0"/>
+  </joint>
+
+  <link name="tip"/>
+
+</robot>
