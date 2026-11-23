@@ -10,6 +10,7 @@ package_name = 'me133a_project'
 otherfiles = [
     ('share/' + package_name + '/launch', glob('launch/*')),
     ('share/' + package_name + '/urdf',   glob('urdf/*')),
+    ('share/' + package_name + '/rviz',   ['rod_visualization.rviz']),
 ]
 
 

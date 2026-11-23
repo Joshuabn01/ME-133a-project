@@ -10,6 +10,7 @@ class RodMotion(Node):
 
     def __init__(self):
         super().__init__('rod_motion')
+        self.y_offset = self.declare_parameter('y_offset', 0.0).value
 
         # Publishers for rod position, velocity, and visualization
         self.pose_pub = self.create_publisher(PoseStamped, '/rod/pose', 10)
@@ -39,7 +40,7 @@ class RodMotion(Node):
         pose.header.frame_id = 'world'
 
         pose.pose.position.x = 1.3 - 0.2 * t
-        pose.pose.position.y = 0.0
+        pose.pose.position.y = self.y_offset
         pose.pose.position.z = 0.4
 
         pose.pose.orientation.x = 0.0

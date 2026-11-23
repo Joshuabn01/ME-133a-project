@@ -1,79 +1,57 @@
-"""Launch HW6 P4
+"""Launch the Canadarm trajectory and spinning rod together in RViz."""
 
-   ros2 launch me133a_project hw6p4.launch.py
+from pathlib import Path
 
-This should start
-  1) RVIZ, ready to view the robot
-  2) The robot_state_publisher to broadcast the robot model
-  3) The canadarm urdf with trajectopry implimentation
-
-"""
-
-import os
-import xacro
-
-from ament_index_python.packages import get_package_share_directory as pkgdir
-
-from launch                            import LaunchDescription
-from launch.actions                    import DeclareLaunchArgument
-from launch.actions                    import OpaqueFunction
-from launch.actions                    import Shutdown
-from launch.substitutions              import LaunchConfiguration
-from launch_ros.actions                import Node
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import Shutdown
+from launch_ros.actions import Node
 
 
-#
-# Generate the Launch Description
-#
 def generate_launch_description():
+    package_share = Path(get_package_share_directory('me133a_project'))
+    rviz_config = package_share / 'rviz' / 'rod_visualization.rviz'
+    robot_description = (package_share / 'urdf' / 'canadarm2.urdf').read_text(
+        encoding='utf-8',
+    )
 
-    ######################################################################
-    # LOCATE FILES
-
-    # Locate the RVIZ configuration file.
-    rvizcfg = os.path.join(pkgdir('utils'), 'rviz', 'viewurdfplus.rviz')
-
-    # Locate the URDF file.
-    urdf = os.path.join(pkgdir('me133a_project'), 'urdf', 'canadarm2.urdf')
-
-    # Load the robot's URDF file (XML).
-    with open(urdf, 'r') as file:
-        robot_description = file.read()
-
-
-    ######################################################################
-    # PREPARE THE LAUNCH ELEMENTS
-
-    # Configure a node for the robot_state_publisher.
     node_robot_state_publisher = Node(
-        name       = 'robot_state_publisher', 
-        package    = 'robot_state_publisher',
-        executable = 'robot_state_publisher',
-        output     = 'screen',
-        parameters = [{'robot_description': robot_description}])
+        name='robot_state_publisher',
+        package='robot_state_publisher',
+        executable='robot_state_publisher',
+        output='screen',
+        parameters=[{'robot_description': robot_description}],
+    )
 
-    # Configure a node for RVIZ
     node_rviz = Node(
-        name       = 'rviz', 
-        package    = 'rviz2',
-        executable = 'rviz2',
-        output     = 'screen',
-        arguments  = ['-d', rvizcfg],
-        on_exit    = Shutdown())
-    
-    # Configure a node for the joint trajectory
+        name='rviz',
+        package='rviz2',
+        executable='rviz2',
+        output='screen',
+        arguments=['-d', str(rviz_config)],
+        on_exit=Shutdown(),
+    )
+
     node_trajectory = Node(
-        name       = 'trajectory', 
-        package    = 'me133a_project',
-        executable = 'trajectory',
-        output     = 'screen')
+        name='trajectory',
+        package='me133a_project',
+        executable='trajectory',
+        output='screen',
+    )
 
+    node_rod_motion = Node(
+        name='rod_motion',
+        package='me133a_project',
+        executable='rod_motion',
+        output='screen',
+        # Keep the rod's path clear of the Canadarm mounting base.
+        parameters=[{'y_offset': 1.35}],
+        on_exit=Shutdown(reason='rod_motion stopped; see its output above'),
+    )
 
-    ######################################################################
-    # RETURN THE ELEMENTS IN ONE LIST
     return LaunchDescription([
-        # Start the robot_state_publisher, RVIZ, and the trajectory.
         node_robot_state_publisher,
         node_rviz,
         node_trajectory,
+        node_rod_motion,
     ])
