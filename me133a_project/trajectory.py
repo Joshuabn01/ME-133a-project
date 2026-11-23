@@ -48,28 +48,30 @@ class TrajectoryNode(Node):
         # INITIALIZE YOUR TRAJECTORY DATA!
 
         # Define the list of joint names MATCHING THE JOINT NAMES IN THE URDF!
-        self.jointnames=['theta1','theta2','theta3','theta4','theta5','theta6']
+        self.jointnames=['Shoulder_Roll', 'Shoulder_Yaw', 'Shoulder_Pitch',
+                   'Elbow_Pitch', 'Wrist_Pitch', 'Wrist_Yaw', 'Wrist_Roll']
 
         # Set up the kinematic chain object.
         self.chain = KinematicChain(self, 'world', 'tip', self.jointnames)
 
         # Define the matching initial joint/task positions.
-        self.q0 = np.radians(np.array([0, 90, -90, 0, 0, 0]))
-        #self.p0 = np.array([0.0, 0.55, 1.0])
-        #self.R0 = Reye()
+        self.q0 = np.radians(np.array([0, 0, -30, 60, -30, 0, 0]))
         (self.p0, self.R0, _, _) = self.chain.fkin(self.q0)
 
         # Define the other points.
-        self.pleft  = np.array([0.3, 0.5, 0.15])
-        self.pright = np.array([-0.3, 0.5, 0.15])
-        self.plift = np.array([0.0, 0.0, 0.3])
+        self.pgoal = np.array([12.0, 3.0, 2.0])
 
+        self.T_MOVE = 10.0
+        self.T_GRIP = 2.0
+        self.T_END  = self.T_MOVE + self.T_GRIP + 2.0
+        self.grip_open   = 0.0
+        self.grip_closed = 0.18
+        
         self.qd = self.q0
         self.pd = self.p0
         self.Rd = self.R0
         
         self.lam = 20
-
 
         ##############################################################
         # Setup the logistics of the node:
@@ -113,78 +115,30 @@ class TrajectoryNode(Node):
         # COMPUTE THE TRAJECTORY AT THIS TIME INSTANCE.
 
         # Stop everything after 11s - makes the graphing nicer.
-        if self.t > 8.0:
+        if self.t > self.T_END:
             self.future.set_result("Trajectory has ended")
             return
 
         # Decide which phase we are in:
-        if self.t < 3.0:
-            if self.t < 1.0:
-                (s0, s0dot) = goto(self.t, 1.0, 0.0, 1.0)
+        if self.t < self.T_MOVE:
+            (s, sdot) = goto(self.t, self.T_MOVE, 0.0, 1.0)
 
-                pd = self.p0 + (self.pright + self.plift - self.p0) * s0
-                vd =           (self.pright + self.plift - self.p0) * s0dot
-            else:
-                (s0, s0dot) = goto(self.t - 1, 2.0, 0.0, 1.0)
-
-                pd = self.pright+self.plift + -self.plift * s0
-                vd = -self.plift * s0dot
-
-            Rd = Reye()
-            wd = np.zeros(3)
-
-        else:
-            t1 = (self.t - 3.0) % 5.0
-
-            if t1 < 0.8:  
-                (s0, s0dot) = goto(t1, 0.8, 0, 1.0)
-                pd = self.pright + self.plift * s0
-                vd = self.plift * s0dot
-                
-                Rd = Reye()
-                wd = np.zeros(3)
+            pd = self.p0 + (self.pgoal - self.p0)*s
+            vd = (self.pgoal - self.p0)*sdot
+            grip = self.grip_open
             
-            elif t1 < 1.6: 
-                (s0, s0dot) = goto(t1-0.8, 0.8, 0, 1.0)
-                pd = self.pright+self.plift + (self.pleft - self.pright) * s0
-                vd = (self.pleft - self.pright) * s0dot
-                
-                Rd = Rotx(-pi/2 * s0) @ Roty(-pi/2 * s0)
-                wd = nx() * (-pi/2 * s0dot) + Rotx(-pi/2 * s0) @ ny() * (-pi/2 * s0dot)
-                
-            elif t1 < 2.4: 
-                (s0, s0dot) = goto(t1-1.6, 0.8, 0, 1.0)
-                pd = self.pleft+self.plift - self.plift * s0
-                vd = -self.plift * s0dot
-                
-                Rd = Rotx(-pi/2) @ Roty(-pi/2)
-                wd = np.zeros(3)
-                
-            elif t1 < 3.2: 
-                (s0, s0dot) = goto(t1-2.4, 0.8, 0, 1.0)
-                pd = self.pleft + self.plift * s0
-                vd = self.plift * s0dot
-                
-                Rd = Rotx(-pi/2) @ Roty(-pi/2)
-                wd = np.zeros(3)
-                
-            elif t1 < 4.0: 
-                (s0, s0dot) = goto(t1-3.2, 0.8, 0, 1.0)
-                pd = self.pleft+self.plift + (self.pright - self.pleft) * s0
-                vd = (self.pright - self.pleft) * s0dot
-                
-                Rd = Rotx(-pi/2 * (1 - s0)) @ Roty(-pi/2 * (1 - s0))
-                wd = nx() * (pi/2 * s0dot) + Rotx(-pi/2 * (1 - s0)) @ ny() * (pi/2 * s0dot)
-                
-            else: 
-                (s0, s0dot) = goto(t1-4.0, 1.0, 0, 1.0)
-                pd = self.pright+self.plift - self.plift * s0
-                vd = -self.plift * s0dot
+        else:
+            pd = self.pgoal
+            vd = np.zeros(3)
+            tgripped = min(self.t - self.T_MOVE, self.T_GRIP)
+            (s1, _) = goto(tgripped, self.T_GRIP, 0.0, 1.0)
+            grip = self.grip_open + (self.grip_closed - self.grip_open)*s1
 
-                Rd = Reye()
-                wd = np.zeros(3)
-                        
-        
+        Rd = Reye()
+        wd = np.zeros(3)
+
+                    
+      
         (p, R, Jv, Jw) = self.chain.fkin(self.qd)
         
         vr = vd + self.lam * ep(self.pd, p)
@@ -193,7 +147,7 @@ class TrajectoryNode(Node):
         xr = np.concatenate((vr, wr))
         J = np.vstack((Jv, Jw))
         
-        qddot = np.linalg.inv(J) @ xr
+        qddot = np.linalg.pinv(J) @ xr
         qd = self.qd + self.dt * qddot
         
         qcdot = qddot
@@ -211,9 +165,9 @@ class TrajectoryNode(Node):
         header=Header(stamp=self.now.to_msg(), frame_id='world')
         self.pubjoint.publish(JointState(
             header=header,
-            name=self.jointnames,
-            position=qc.tolist(),
-            velocity=qcdot.tolist()))
+            name=self.jointnames + ['Gripper_Finger'],
+            position=qc.tolist() + [grip],
+            velocity=qcdot.tolist() + [0.0]))
         self.pubpose.publish(PoseStamped(
             header=header,
             pose=Pose_from_Rp(Rd,pd)))
