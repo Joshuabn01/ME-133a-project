@@ -1,4 +1,4 @@
-"""Launch the Canadarm trajectory and spinning rod together in RViz."""
+"""Launch the Canadarm rod capture demo in RViz."""
 
 from pathlib import Path
 
@@ -20,7 +20,7 @@ def generate_launch_description():
         package='robot_state_publisher',
         executable='robot_state_publisher',
         output='screen',
-        parameters=[{'robot_description': robot_description}],
+        parameters=[{'robot_description': robot_description, 'publish_frequency': 100.0}],
     )
 
     node_rviz = Node(
@@ -37,21 +37,13 @@ def generate_launch_description():
         package='me133a_project',
         executable='trajectory',
         output='screen',
-    )
-
-    node_rod_motion = Node(
-        name='rod_motion',
-        package='me133a_project',
-        executable='rod_motion',
-        output='screen',
-        # Keep the rod's path clear of the Canadarm mounting base.
-        parameters=[{'y_offset': 1.35}],
-        on_exit=Shutdown(reason='rod_motion stopped; see its output above'),
+        # Run the rod and arm on the same clock and joint sample for capture.
+        parameters=[{'capture_rod': True}],
+        on_exit=Shutdown(reason='trajectory stopped; see its output above'),
     )
 
     return LaunchDescription([
         node_robot_state_publisher,
         node_rviz,
         node_trajectory,
-        node_rod_motion,
     ])

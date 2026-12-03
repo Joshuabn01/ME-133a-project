@@ -1,0 +1,55 @@
+"""Numerical checks for the kinematic capture geometry and transform."""
+
+import numpy as np
+import pytest
+
+from me133a_project.grasp import capture_transform
+
+
+LENGTH = 1.50
+DIAMETER = 0.12
+FINGER_TRAVEL = 0.155
+
+
+def transform(angle, translation):
+    """Build a rigid transform with a rotation about Y."""
+    c, s = np.cos(angle), np.sin(angle)
+    result = np.eye(4)
+    result[:3, :3] = [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+    result[:3, 3] = translation
+    return result
+
+
+@pytest.mark.parametrize('axis_angle', [0.01, np.pi - 0.01])
+def test_capture_preserves_pose_and_marks(axis_angle):
+    world_tool = transform(0.6, [12.0, 3.0, 2.0])
+    actual_offset = transform(axis_angle, [0.004, 0.001, -0.025])
+    world_rod = world_tool @ actual_offset
+    tool_rod = capture_transform(world_tool, world_rod, LENGTH, DIAMETER, FINGER_TRAVEL)
+    np.testing.assert_allclose(tool_rod, actual_offset, atol=1e-12)
+    np.testing.assert_allclose(world_tool @ tool_rod, world_rod, atol=1e-12)
+
+    # Track points on both ends and the asymmetric stripe through attachment.
+    marks = np.array([[0.0, 0.0, 0.06], [0.0, 0.0, 0.0], [-0.75, 0.75, 0.2], [1, 1, 1]])
+    np.testing.assert_allclose((world_tool @ tool_rod) @ marks, world_rod @ marks, atol=1e-12)
+
+    next_tool = transform(1.2, [12.05, 3.02, 2.1])
+    attached_rod = next_tool @ tool_rod
+    np.testing.assert_allclose(np.linalg.solve(next_tool, attached_rod), actual_offset, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    'angle,center,diameter,finger_travel',
+    [
+        (0.0, [0.02, 0.0, 0.0], DIAMETER, FINGER_TRAVEL),  # Beyond the pads.
+        (0.0, [0.0, 0.01, 0.0], DIAMETER, FINGER_TRAVEL),  # One pad misses.
+        (0.0, [0.0, 0.0, 0.10], DIAMETER, FINGER_TRAVEL),  # Outside the band.
+        (0.3, [0.0, 0.0, 0.0], DIAMETER, FINGER_TRAVEL),   # Misaligned axis.
+        (0.0, [0.0, 0.0, 0.0], DIAMETER, 0.0),            # Open gripper.
+        (0.0, [0.0, 0.0, 0.0], 0.04, 0.18),               # Below minimum gap.
+    ],
+)
+def test_capture_rejects_invalid_grasp(angle, center, diameter, finger_travel):
+    assert capture_transform(
+        np.eye(4), transform(angle, center), LENGTH, diameter, finger_travel
+    ) is None

@@ -209,11 +209,12 @@ class URDFStep():
     # Return a complete multi-line description
     def __str__(self, prefix="step."):
         space = " " * (len(prefix) + 8)
+        shift = str(self.Tshift).replace("\n", "\n" + space)
         return (
             "-" * (len(prefix) + 31) + "\n" +
             f"{prefix}name    '{self.name}'\n" +
             f"{prefix}type    {self.type.name}\n" +
-            f"{prefix}Tshift  {str(self.Tshift).replace("\n", "\n"+space)}\n" +
+            f"{prefix}Tshift  {shift}\n" +
             f"{prefix}nlocal  {str(self.nlocal)}\n" +
             f"{prefix}dof     {str(self.dof)}\n")
 
