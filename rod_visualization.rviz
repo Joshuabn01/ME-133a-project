@@ -71,6 +71,7 @@ Visualization Manager:
       Name: Marker
       Namespaces:
         rod: true
+        scenario_status: true
       Topic:
         Depth: 5
         Durability Policy: Volatile

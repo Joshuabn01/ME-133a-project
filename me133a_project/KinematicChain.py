@@ -149,8 +149,11 @@ def parse_HTML(node, html, baseframe, tipframe):
 
         # Convert the collected information into a single URDF step.
         # Note the axis (nlocal) is meaningless for a fixed joint.
+        limits = (-np.inf, np.inf)
+        if joint.type in ('revolute', 'prismatic') and joint.limit is not None:
+            limits = (joint.limit.lower, joint.limit.upper)
         chain.insert(0, URDFStep(
-            name=joint.name, type=type, Tshift=Tshift, nlocal=nlocal))
+            name=joint.name, type=type, Tshift=Tshift, nlocal=nlocal, limits=limits))
 
     # Return the chain.
     return chain
@@ -190,12 +193,13 @@ class JointType(enum.Enum):
 
 # Define a single step in the URDF (kinematic chain).
 class URDFStep():
-    def __init__(self, name, type, Tshift, nlocal):
+    def __init__(self, name, type, Tshift, nlocal, limits=(-np.inf, np.inf)):
         # Store the permanent/fixed/URDF data.
         self.name   = name      # Joint name
         self.type   = type      # Joint type (per above enumeration)
         self.Tshift = Tshift    # Fixed transform w.r.t. previous frame
         self.nlocal = nlocal    # Joint axis in this local frame
+        self.limits = limits    # Position limits in radians or meters
 
         # Match against the joint numbers
         self.dof    = None      # Joint DOF number (or None if FIXED)
@@ -250,6 +254,13 @@ class KinematicChain():
                 step.dof = dof          # Mark the active dof number
                 dof += 1                # Increment the dof number
         self.dofs = dof
+        self.position_limits = np.array([s.limits for s in self.chain if s.dof is not None])
+        # Triangle-inequality bound on the tip distance from the base frame.
+        self.reach_bound = sum(
+            np.linalg.norm(s.Tshift[:3, 3])
+            + (max(abs(lo) for lo in s.limits) if s.type == JointType.LINEAR else 0.0)
+            for s in self.chain
+        )
         info(node, "URDF has %d steps, %d active DOFs:" %
              (self.steps, self.dofs))
 

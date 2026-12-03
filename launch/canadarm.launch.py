@@ -4,8 +4,36 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import Shutdown
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, Shutdown
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+from me133a_project.scenarios import DEFAULT_DEMO_PAUSE, SCENARIOS
+
+
+def launch_trajectory(context):
+    """Load the scenario preset and any optional ROS parameter file."""
+    scenario = LaunchConfiguration('scenario').perform(context)
+    params_file = LaunchConfiguration('params_file').perform(context)
+    preset = {} if scenario == 'demo' else SCENARIOS[scenario]
+    parameters = [{**preset, 'capture_rod': True, 'scenario_name': scenario}]
+    if scenario == 'demo':
+        if params_file:
+            raise ValueError('params_file is for individual scenarios; demo uses the fixed presets')
+        parameters[0]['demo_pause'] = float(LaunchConfiguration('demo_pause').perform(context))
+    if params_file:
+        path = Path(params_file).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f'params_file does not exist: {path}')
+        parameters.append(path)
+    return [Node(
+        name='trajectory',
+        package='me133a_project',
+        executable='trajectory',
+        output='screen',
+        parameters=parameters,
+        on_exit=Shutdown(reason='trajectory stopped; see its output above'),
+    )]
 
 
 def generate_launch_description():
@@ -32,18 +60,15 @@ def generate_launch_description():
         on_exit=Shutdown(),
     )
 
-    node_trajectory = Node(
-        name='trajectory',
-        package='me133a_project',
-        executable='trajectory',
-        output='screen',
-        # Run the rod and arm on the same clock and joint sample for capture.
-        parameters=[{'capture_rod': True}],
-        on_exit=Shutdown(reason='trajectory stopped; see its output above'),
-    )
-
     return LaunchDescription([
+        DeclareLaunchArgument('scenario', default_value='baseline',
+                              choices=[*SCENARIOS, 'demo'],
+                              description='Individual interception scenario or sequential demo'),
+        DeclareLaunchArgument('demo_pause', default_value=str(DEFAULT_DEMO_PAUSE),
+                              description='Seconds to pause at home between demo trials'),
+        DeclareLaunchArgument('params_file', default_value='',
+                              description='Optional ROS YAML file for /trajectory parameters'),
         node_robot_state_publisher,
         node_rviz,
-        node_trajectory,
+        OpaqueFunction(function=launch_trajectory),
     ])
