@@ -23,7 +23,7 @@ from utils.TrajectoryUtils import goto
 from me133a_project.KinematicChain import KinematicChain
 from me133a_project.dynamics_diagnostics import DynamicsDiagnostics, finite_parameter
 from me133a_project.grasp import FINGER_TRAVEL_LIMIT, OPEN_PAD_GAP, capture_transform, grasp_ready
-from me133a_project.inverse_kinematics import integrate_limited, pseudoinverse_velocity
+from me133a_project.inverse_kinematics import blended_inverse, integrate_limited
 from me133a_project.rod_motion import RodSimulation
 from me133a_project.scenarios import DEFAULT_DEMO_PAUSE, DEMO_SCENARIOS, UNREACHABLE_REACH_TARGET
 from me133a_project.singularity import jacobian_metrics
@@ -219,9 +219,9 @@ class TrajectoryNode(Node):
         return pd, vd / TIME_SCALE, Rd, wd / TIME_SCALE, grip
 
     def command_arm(self, p, R, Jv, Jw, pd, Rd, vd, wd, speed_scale=1.0):
-        """Evaluate the pseudoinverse and integrate within the URDF bounds."""
+        """Apply Explicit Blending and integrate within the URDF bounds."""
         twist = np.r_[vd + FEEDBACK_GAIN * ep(pd, p), wd + FEEDBACK_GAIN * eR(Rd, R)]
-        raw = pseudoinverse_velocity(Jv, Jw, twist)
+        raw = blended_inverse(np.vstack((Jv, Jw))) @ twist
         if not np.all(np.isfinite(raw)):
             raise FloatingPointError('nonfinite joint velocity')
         self.qd, qdot = integrate_limited(

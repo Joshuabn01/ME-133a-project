@@ -1,22 +1,27 @@
-"""Checks for the pseudoinverse and URDF-limited integration."""
+"""Checks for Explicit Blending and URDF-limited integration."""
 
 import numpy as np
 import pytest
 
-from me133a_project.inverse_kinematics import integrate_limited, pseudoinverse_velocity
+from me133a_project.inverse_kinematics import blended_inverse, integrate_limited
 
 
-@pytest.mark.parametrize('last_sigma', [1.0, 1e-8, 0.0])
-def test_pseudoinverse_velocity(last_sigma):
-    J = np.c_[np.diag([1.0, 2.0, 3.0, 4.0, 5.0, last_sigma]), np.zeros(6)]
-    qdot = pseudoinverse_velocity(J[:3], J[3:], np.ones(6))
-    assert np.all(np.isfinite(qdot))
-    projected_twist = np.ones(6)
-    if last_sigma == 0.0:
-        projected_twist[-1] = 0.0
-        assert qdot[-2] == 0.0
-    np.testing.assert_allclose(J @ qdot, projected_twist)
-    assert qdot[-1] == 0.0
+def test_well_conditioned_geometric_jacobian():
+    rng = np.random.default_rng(133)
+    J = rng.normal(size=(6, 7))
+    assert np.linalg.svd(J, compute_uv=False)[-1] > 0.1
+    np.testing.assert_allclose(blended_inverse(J), np.linalg.pinv(J), atol=1e-12)
+
+
+def test_singular_gains_and_threshold_continuity():
+    delta = 1e-9
+    sigmas = [0., .05, .1 - delta, .1, .1 + delta, 2.]
+    J = np.column_stack((np.diag(sigmas), np.zeros(6)))
+    inverse = blended_inverse(J)
+    gains = [0., 5., (.1 - delta) / .1**2, 10., 1. / (.1 + delta), .5]
+    np.testing.assert_allclose(inverse, np.vstack((np.diag(gains), np.zeros(6))), atol=1e-13)
+    assert np.linalg.norm(inverse, ord=2) == pytest.approx(10.)
+    np.testing.assert_allclose(inverse.diagonal()[2:5], 10., rtol=2e-8)
 
 
 def test_rate_and_position_limits():

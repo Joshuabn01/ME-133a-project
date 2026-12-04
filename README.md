@@ -56,7 +56,9 @@ that leaves time for the approach and two-second gripper closure. Its final
 approach brings the URDF tip (the midpoint between the pads) to the rod's
 central grasp band. The desired tip +X points along the approach direction
 and tip Y spans the gap between the fingers. The controller tracks this
-rod-relative orientation through closure using the Moore–Penrose pseudoinverse.
+rod-relative orientation through closure using Explicit Blending on the geometric Jacobian.
+The threshold is the default `gamma` in `me133a_project/inverse_kinematics.py`.
+Singular values below it receive gain `s / gamma²`. All others receive `1 / s`.
 
 Capture requires both pad contacts, a closed gripper, at most 10 mm grasp-point
 separation, 5° orientation error, 0.0016 m/s relative linear speed, and

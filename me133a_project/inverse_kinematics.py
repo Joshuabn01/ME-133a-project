@@ -3,9 +3,15 @@
 import numpy as np
 
 
-def pseudoinverse_velocity(Jv, Jw, twist):
-    """Use the original geometric Jacobian and NumPy's SVD rank cutoff."""
-    return np.linalg.pinv(np.vstack((Jv, Jw))) @ twist
+def blended_inverse(J, gamma=1.0):
+    """Apply Explicit Blending to the singular values of the geometric Jacobian."""
+    if not np.isfinite(gamma) or gamma <= 0:
+        raise ValueError('gamma must be finite and positive')
+    U, s, Vt = np.linalg.svd(J, full_matrices=False)
+    gains = np.empty_like(s)
+    for i, sigma in enumerate(s):
+        gains[i] = 1.0 / sigma if sigma >= gamma else sigma / gamma**2
+    return Vt.T @ np.diag(gains) @ U.T
 
 
 def integrate_limited(q, velocity, dt, speed_limits, position_limits, speed_scale=1.0):
