@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from me133a_project.grasp import capture_transform, grasp_ready
+from me133a_project.grasp import capture_transform, grasp_ready, red_end_up
 
 
 LENGTH = 1.50
@@ -18,6 +18,15 @@ def transform(angle, translation):
     result[:3, :3] = [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
     result[:3, 3] = translation
     return result
+
+
+@pytest.mark.parametrize('degrees, expected', [
+    (0., False), (90., False), (174., False), (176., True),
+    (180., True), (184., True), (186., False), (360., False),
+])
+def test_red_end_up_uses_the_signed_rod_axis(degrees, expected):
+    rod = transform(np.deg2rad(degrees), [1., 2., 3.])
+    assert bool(red_end_up(rod)) == expected
 
 
 @pytest.mark.parametrize('axis_angle', [0.01, np.pi - 0.01])

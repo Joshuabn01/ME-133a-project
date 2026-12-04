@@ -1,73 +1,41 @@
 import math
 
 import numpy as np
-import rclpy
-from rclpy.node import Node
 from geometry_msgs.msg import Point, PoseStamped, TwistStamped
-from std_msgs.msg import ColorRGBA, Header
+from std_msgs.msg import ColorRGBA
 from utils.TransformHelpers import (
     Pose_from_T, Quaternion_from_quat, Roty, T_from_Rp, Twist_from_vw, quat_from_Quaternion
 )
 from visualization_msgs.msg import Marker
 
-from me133a_project.grasp import GRASP_BAND_FRACTION, capture_transform
-
-
-def finite_parameter(node, name, default, overrides=None):
-    """Read a finite scalar or fixed-size vector from a startup parameter."""
-    value = (node.declare_parameter(name, default).value if overrides is None
-             else overrides.get(name, default))
-    if np.shape(value) != np.shape(default) or not np.all(np.isfinite(value)):
-        raise ValueError(f'{name} must contain finite values with shape {np.shape(default)}')
-    return np.asarray(value, dtype=float) if isinstance(default, list) else value
+from me133a_project.grasp import GRASP_BAND_FRACTION, capture_transform, red_end_up
 
 
 class RodSimulation:
 
-    def __init__(self, node, stop_position=(0.3, 0.0, 0.4), overrides=None, time_scale=1):
+    def __init__(self, node, time_scale):
         self.time_scale = time_scale
-        self.reset(node, stop_position, overrides)
+        self.translation_velocity = np.array([-0.2, 0.0, 0.0])
+        self.translation_duration = 5.0
+        self.initial_phase = 0.0
+        self.spin_rate = 1.0  # rad per playback second about world Y
+        self.rod_length = 1.50  # m
+        self.rod_diameter = 0.12  # m
+        self.rod_mass = 1.0  # kg
+        self.marker = self.create_rod_marker()
         self.pose_pub = node.create_publisher(PoseStamped, '/rod/pose', 10)
         self.twist_pub = node.create_publisher(TwistStamped, '/rod/twist', 10)
         self.marker_pub = node.create_publisher(Marker, '/rod/marker', 10)
 
-    def reset(self, node, stop_position, overrides):
-        """Load the next target while keeping the existing publishers."""
-        def parameter(name, default):
-            return finite_parameter(node, name, default, overrides)
-
-        # Keep y_offset as the default Y coordinate for older launches.
-        x, y, z = stop_position
-        y = parameter('y_offset', float(y))
-        self.stop_position = parameter('rod_intercept_position', [x, y, z])
-        self.translation_velocity = parameter('rod_translation_velocity', [-0.2, 0.0, 0.0])
-        self.translation_duration = parameter('rod_translation_duration', 5.0)
-        if self.translation_duration <= 0.0:
-            raise ValueError('rod_translation_duration must be positive')
-        expected_start = self.stop_position - self.translation_velocity * self.translation_duration
-        self.initial_position = parameter('rod_initial_position', expected_start.tolist())
-        if not np.allclose(self.initial_position, expected_start, rtol=0.0, atol=1e-9):
-            raise ValueError(
-                'rod_initial_position + rod_translation_velocity * rod_translation_duration '
-                'must equal rod_intercept_position'
-            )
-        self.initial_phase = parameter('rod_initial_phase', 0.0)
-        self.spin_rate = parameter('rod_spin_rate', 1.0)  # rad per playback second, world Y
-        if not math.isfinite(self.phase_at(self.translation_duration)):
-            raise ValueError('rod_initial_phase and rod_spin_rate must give a finite translation-end phase')
-        self.rod_length = parameter('rod_length', 1.50)  # m
-        self.rod_diameter = parameter('rod_diameter', 0.12)  # m
-        # Nominal mass in kg for future dynamics. No material is assumed.
-        self.rod_mass = parameter('rod_mass', 1.0)
-        if min(self.rod_length, self.rod_diameter, self.rod_mass) <= 0.0:
-            raise ValueError('rod_length, rod_diameter, and rod_mass must be positive')
-
-        self.marker = self.create_rod_marker()
+    def reset(self, stop_position):
+        """Start the next free rod at its original translation offset and spin phase."""
+        self.stop_position = np.array(stop_position)
+        self.initial_position = self.stop_position - self.translation_velocity * self.translation_duration
         self.tool_rod = None
         self.last_quaternion = None
 
     def remove_marker(self, header):
-        """Remove only the active target, leaving the status marker visible."""
+        """Remove the active target from RViz."""
         self.marker_pub.publish(Marker(
             header=header, ns=self.marker.ns, id=self.marker.id, action=Marker.DELETE
         ))
@@ -75,6 +43,11 @@ class RodSimulation:
     def phase_at(self, elapsed):
         """Return the unwrapped angle of the free rod about world Y."""
         return self.initial_phase + self.spin_rate * elapsed
+
+    def next_red_up(self, earliest):
+        """Predict the next odd-pi crossing of the demo's positive world-Y spin."""
+        turn = math.ceil((self.phase_at(earliest) - math.pi) / math.tau)
+        return (math.pi + turn * math.tau - self.initial_phase) / self.spin_rate
 
     def create_rod_marker(self):
         """Build one colored surface in the rod frame, with local Z along its length."""
@@ -144,14 +117,16 @@ class RodSimulation:
         offset = world_rod[:3, 3] - world_tool[:3, 3]
         return world_rod, tool_twist[:3] + np.cross(angular, offset), angular
 
-    def update(self, elapsed, header, world_tool=None, tool_twist=None, finger_travel=None):
+    def update(self, elapsed, header, world_tool, tool_twist, finger_travel=None):
         """Publish one sample and report whether the rod attached on this step."""
         captured = False
         if self.tool_rod is None and finger_travel is not None:
-            self.tool_rod = capture_transform(
-                world_tool, self.free_state(elapsed)[0], self.rod_length, self.rod_diameter, finger_travel
-            )
-            captured = self.tool_rod is not None
+            free_rod, _, _ = self.free_state(elapsed)
+            if red_end_up(free_rod):
+                self.tool_rod = capture_transform(
+                    world_tool, free_rod, self.rod_length, self.rod_diameter, finger_travel
+                )
+                captured = self.tool_rod is not None
         world_rod, linear, angular = self.state(elapsed, world_tool, tool_twist)
 
         pose = Pose_from_T(world_rod)
@@ -174,34 +149,3 @@ class RodSimulation:
         self.marker.pose = pose
         self.marker_pub.publish(self.marker)
         return captured
-
-
-class RodMotion(Node):
-
-    def __init__(self):
-        super().__init__('rod_motion')
-        self.rod = RodSimulation(self)
-        self.start_time = self.get_clock().now()
-        self.timer = self.create_timer(0.02, self.update)
-
-    def update(self):
-        now = self.get_clock().now()
-        elapsed = (now - self.start_time).nanoseconds / 1e9
-        self.rod.update(elapsed, Header(stamp=now.to_msg(), frame_id='world'))
-
-
-def main(args=None):
-    rclpy.init(args=args)
-    node = RodMotion()
-
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        node.destroy_node()
-        rclpy.shutdown()
-
-
-if __name__ == '__main__':
-    main()

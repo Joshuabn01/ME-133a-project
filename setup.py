@@ -4,7 +4,7 @@ package_name = 'me133a_project'
 
 otherfiles = [
     ('share/' + package_name + '/launch',
-     ['launch/canadarm.launch.py', 'launch/canadarm_view.launch.py']),
+     ['launch/canadarm.launch.py']),
     ('share/' + package_name + '/urdf', ['urdf/canadarm2.urdf']),
     ('share/' + package_name + '/rviz',   ['rod_visualization.rviz']),
 ]
@@ -28,7 +28,6 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'rod_motion = me133a_project.rod_motion:main',
             'trajectory = me133a_project.trajectory:main',
         ],
     },

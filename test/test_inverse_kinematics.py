@@ -20,10 +20,9 @@ def test_pseudoinverse_velocity(last_sigma):
 
 
 def test_rate_and_position_limits():
-    q, qdot, rate_limited, position_limited = integrate_limited(
+    q, qdot = integrate_limited(
         np.array([0.95, 0.10, 0.10]), np.array([4.0, 2.0, 1.0]), 0.25,
         np.ones(3), np.array([[-1.0, 1.0]] * 3),
     )
-    assert rate_limited and position_limited
     np.testing.assert_allclose(q, [1.0, 0.225, 0.1625])
     np.testing.assert_allclose(qdot, [0.2, 0.5, 0.25])

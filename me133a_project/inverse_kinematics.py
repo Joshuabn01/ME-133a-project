@@ -16,4 +16,4 @@ def integrate_limited(q, velocity, dt, speed_limits, position_limits, speed_scal
                        where=exceeds_limit)
     proposed = q + dt * speed_scale * min(scales) * velocity
     bounded = np.clip(proposed, *position_limits.T)
-    return bounded, (bounded - q) / dt, bool(np.any(exceeds_limit)), bool(np.any(proposed != bounded))
+    return bounded, (bounded - q) / dt

@@ -7,7 +7,7 @@ import numpy as np
 
 # Canadarm2 boom joint spacing in meters, used for the diagnostic scaling.
 CHARACTERISTIC_LENGTH = 7.11
-# The far trial reached 0.057, versus at least 0.228 for other moving trials.
+# Color thresholds for the scaled Jacobian in the live display.
 CONDITIONING_POOR_SIGMA = 0.10
 CONDITIONING_WARNING_SIGMA = 0.18
 
