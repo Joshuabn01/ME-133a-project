@@ -1,169 +1,201 @@
-'''trajectory.py
+"""Publish the arm, trajectory references, and synchronized rod simulation."""
 
-   Node:        /trajectory
-   Publish:     /joint_states           sensor_msgs/JointState
-                /pose                   geometry_msgs.msg/PoseStamped
-                /twist                  geometry_msgs.msg/TwistStamped
-
-'''
+import json
 
 import rclpy
 import numpy as np
 import tf2_ros
 
-from math               import atan2, cos, isfinite, pi, sin, tau
+from math import atan2, cos, isfinite, pi, sin, tau
 
-from asyncio            import Future
-from rclpy.node         import Node
-from geometry_msgs.msg  import PoseStamped, TwistStamped
-from geometry_msgs.msg  import TransformStamped
-from sensor_msgs.msg    import JointState
-from std_msgs.msg       import Header
+from rclpy.clock import Clock, ClockType
+from rclpy.node import Node
+from rclpy.time import Time
+from rosgraph_msgs.msg import Clock as ClockMessage
+from geometry_msgs.msg import PoseStamped, TransformStamped, TwistStamped
+from sensor_msgs.msg import JointState
+from std_msgs.msg import Header
 from visualization_msgs.msg import Marker
 
-# Grab the Utilities
-from utils.TransformHelpers     import *
-from utils.TrajectoryUtils      import *
+from utils.TransformHelpers import (
+    Pose_from_Rp, Rotn, Rotx, Roty, Rotz, T_from_Rp, Transform_from_Rp,
+    Twist_from_vw, axisangle_from_R, eR, ep,
+)
+from utils.TrajectoryUtils import goto
 
-# Grab the general fkin from HW5 P6.
-from me133a_project.KinematicChain     import KinematicChain
-from me133a_project.grasp import FINGER_TRAVEL_LIMIT, OPEN_PAD_GAP
+from me133a_project.KinematicChain import KinematicChain
+from me133a_project.grasp import FINGER_TRAVEL_LIMIT, OPEN_PAD_GAP, capture_transform, grasp_ready
+from me133a_project.inverse_kinematics import integrate_limited, pseudoinverse_velocity
 from me133a_project.rod_motion import RodSimulation, finite_parameter
-from me133a_project.scenarios import DEFAULT_DEMO_PAUSE, SCENARIOS
+from me133a_project.scenarios import (
+    DEFAULT_DEMO_PAUSE, DEMO_SCENARIOS, SCENARIOS, UNREACHABLE_REACH_TARGET,
+)
+from me133a_project.singularity import (
+    CHARACTERISTIC_LENGTH, CONDITIONING_POOR_SIGMA, CONDITIONING_WARNING_SIGMA,
+    conditioning_color, jacobian_metrics, orientation_error_angle,
+)
+from me133a_project.trial_csv import TrialCsv
 
 
-JACOBIAN_LENGTH = 7.11  # Boom joint spacing in meters for the reported SVD.
 BASELINE_TARGET = (12.0, 3.0, 2.0)
 DEFAULT_APPROACH_TIME = 10.0
 DEFAULT_CLOSING_TIME = 2.0
-RESET_DURATION = 2.0
+RELEASE_DURATION = 1.0
 RESULT_DISPLAY_TIME = 1.0
+RETREAT_DISTANCE = 0.60  # m along the direction away from the missed rod
+RETREAT_DURATION = 2.0  # original trajectory seconds
+MAX_REACH_ADVANCE = 2.20  # m past the prevalidated extension waypoint
+TIMEOUT_BRAKE = 0.25  # playback seconds to slow the arm before an unsuccessful hold
+# Preserve the Phase 2 path and phase while respecting URDF speed limits.
+# RViz plays the stretched simulation at the original 100 Hz wall-clock rate.
+TIME_SCALE = 50
+REFERENCE_STEP = 0.01
+SIMULATION_STEP = TIME_SCALE * REFERENCE_STEP
+FEEDBACK_GAIN = 20.0 / TIME_SCALE
 
 
-#
-#   Trajectory Generator Node Class
-#
-#   This inherits all the standard ROS node stuff, but adds an
-#   update() method to be called regularly by an internal timer and a
-#   shutdown method to stop the timer.
-#
-#   Arguments are the node name and a future object (to force a shutdown).
-#
 class TrajectoryNode(Node):
     # Initialization.
-    def __init__(self, name, future):
-        # Initialize the node and store the future object (to end).
+    def __init__(self, name):
         super().__init__(name)
-        self.future = future
 
-        ##############################################################
-        # INITIALIZE YOUR TRAJECTORY DATA!
-
-        # Define the list of joint names MATCHING THE JOINT NAMES IN THE URDF!
         self.jointnames=['Shoulder_Roll', 'Shoulder_Yaw', 'Shoulder_Pitch',
                    'Elbow_Pitch', 'Wrist_Pitch', 'Wrist_Yaw', 'Wrist_Roll']
 
         # Set up the kinematic chain object.
         self.chain = KinematicChain(self, 'world', 'tip', self.jointnames)
+        velocities = [getattr(self.chain.urdf_limits[name], 'velocity', None)
+                      for name in self.jointnames]
+        self.urdf_speed_limits = np.array([np.inf if value is None else value for value in velocities])
+        finger_limit = self.chain.urdf_limits['Gripper_Finger']
+        self.finger_speed_limit = finger_limit.velocity
+        self.finger_travel_limit = min(FINGER_TRAVEL_LIMIT, finger_limit.upper)
+        if (not np.all(self.urdf_speed_limits > 0.0)
+                or not self.finger_speed_limit > 0.0 or finger_limit.lower > 0.0
+                or self.finger_travel_limit <= 0.0):
+            raise ValueError('Invalid URDF limits for the arm or gripper')
 
         # Define the matching initial joint/task positions.
         self.q0 = np.radians(np.array([0, 0, -30, 60, -30, 0, 0]))
-        (self.p0, self.R0, initial_Jv, initial_Jw) = self.chain.fkin(self.q0)
+        lower, upper = self.chain.position_limits.T
+        if not np.all((lower <= self.q0) & (self.q0 <= upper)):
+            raise ValueError('Home joint configuration is outside the URDF position limits')
 
-        self.pgoal = np.array(BASELINE_TARGET)
-        self.T_MOVE = DEFAULT_APPROACH_TIME
-        self.T_GRIP = DEFAULT_CLOSING_TIME
-        self.T_END = self.T_MOVE + self.T_GRIP + 2.0
         self.grip_open   = 0.0
-        self.grip_closed = FINGER_TRAVEL_LIMIT
+        self.grip_closed = self.finger_travel_limit
         self.rod = None
         self.capture_time = None
         self.hold_reason = None
         self.last_grip = self.grip_open
         self.qd = self.q0
-        self.pd = self.p0
-        self.Rd = self.R0
         self.trial_start_tick = 0
-        self.reset_tick = None
+        self.transition_tick = None
+        self.trial_complete = False
         self.demo_trials = ()
         self.demo_results = []
+        self.conditioning_poor = finite_parameter(self, 'conditioning_poor_sigma',
+                                                  CONDITIONING_POOR_SIGMA)
+        self.conditioning_warning = finite_parameter(self, 'conditioning_warning_sigma',
+                                                     CONDITIONING_WARNING_SIGMA)
+        if not 0.0 < self.conditioning_poor < self.conditioning_warning:
+            raise ValueError('Conditioning thresholds must satisfy 0 < poor < warning')
 
-        if self.declare_parameter('capture_rod', False).value:
-            scenario = self.declare_parameter('scenario_name', 'baseline').value
-            self.home_sigma = self.sigma_min(initial_Jv, initial_Jw)
-            self.status_marker = Marker()
-            self.status_marker.ns = 'scenario_status'
-            self.status_marker.type = Marker.TEXT_VIEW_FACING
-            self.status_marker.pose.position.x = 7.5
-            self.status_marker.pose.position.z = 4.5
-            self.status_marker.pose.orientation.w = 1.0
-            self.status_marker.scale.z = 0.45
-            self.status_marker.color.r = self.status_marker.color.g = self.status_marker.color.b = 1.0
-            self.status_marker.color.a = 1.0
-            self.status_marker.lifetime.sec = 1
-            if scenario == 'demo':
-                self.demo_trials = tuple(SCENARIOS)
-                self.demo_pause = finite_parameter(self, 'demo_pause', DEFAULT_DEMO_PAUSE)
-                if self.demo_pause <= 0.0:
-                    raise ValueError('demo_pause must be positive')
-                self.start_trial(self.demo_trials[0], SCENARIOS[self.demo_trials[0]])
-            else:
-                self.start_trial(scenario)
+        scenario = self.declare_parameter('scenario_name', 'baseline').value
+        self.status_marker = Marker()
+        self.status_marker.ns = 'scenario_status'
+        self.status_label = None
+        self.status_marker.type = Marker.TEXT_VIEW_FACING
+        self.status_marker.pose.position.x = 7.5
+        self.status_marker.pose.position.z = 4.5
+        self.status_marker.pose.orientation.w = 1.0
+        self.status_marker.scale.z = 0.45
+        self.status_marker.color.r = self.status_marker.color.g = self.status_marker.color.b = 1.0
+        self.status_marker.color.a = 1.0
+        self.status_marker.lifetime.sec = TIME_SCALE
+        if scenario == 'demo':
+            self.demo_trials = DEMO_SCENARIOS
+            self.demo_pause = finite_parameter(self, 'demo_pause', DEFAULT_DEMO_PAUSE)
+            if self.demo_pause <= 0.0:
+                raise ValueError('demo_pause must be positive')
+            self.start_trial(self.demo_trials[0], SCENARIOS[self.demo_trials[0]])
+        else:
+            self.start_trial(scenario)
 
-        self.lam = 20
 
-        ##############################################################
-        # Setup the logistics of the node:
-        # Add publishers to send the joint and task commands.  Also
-        # add a TF broadcaster, so the desired pose appears in RVIZ.
+        log_csv = self.declare_parameter('log_csv', False).value
+        log_dir = self.declare_parameter('log_dir', 'log/interception').value
+        self.csv_log = TrialCsv(log_dir, self.jointnames) if log_csv else None
+
+        self.pubclock = self.create_publisher(ClockMessage, '/clock', 10)
         self.pubjoint = self.create_publisher(JointState, '/joint_states', 10)
         self.pubpose  = self.create_publisher(PoseStamped, '/pose', 10)
         self.pubtwist = self.create_publisher(TwistStamped, '/twist', 10)
         self.tfbroad  = tf2_ros.TransformBroadcaster(self)
 
-        # Wait for a connection to happen.  This isn't necessary, but
-        # means we don't start until the rest of the system is ready.
-        self.get_logger().info("Waiting for a /joint_states subscriber...")
-        while(not self.count_subscribers('/joint_states')):
-            pass
+        self.tick = -1
+        self.timer = self.create_timer(REFERENCE_STEP, self.update,
+                                       clock=Clock(clock_type=ClockType.STEADY_TIME))
 
-        # Set up the timer to update at 100Hz, with (t=0) occuring in
-        # the first update cycle (dt) from now.
-        self.dt    = 0.01                       # 100Hz.
-        self.tick  = -1
-        self.timer = self.create_timer(self.dt, self.update)
-        self.get_logger().info("Running with dt of %f seconds (%fHz)" %
-                               (self.dt, 1/self.dt))
-
-    # Shutdown
     def shutdown(self):
-        # Destroy the timer, then shut down the node.
-        self.timer.destroy()
+        """Flush the current trial before shutting down."""
+        self.timer.cancel()
+        if self.csv_log is not None:
+            self.csv_log.close()
         self.destroy_node()
 
     def start_trial(self, name, overrides=None):
         """Reset trial-specific state, preserving the clock and publishers."""
         self.scenario_name = name
         self.t = 0.0
-        self.qd, self.pd, self.Rd = self.q0.copy(), self.p0, self.R0
+        self.trial_start_q = self.qd.copy()
+        self.trial_start_p, start_R, Jv, Jw = self.chain.fkin(self.qd)
+        self.pd, self.Rd = self.trial_start_p, start_R
+        self.start_axis, self.start_angle = axisangle_from_R(Rotx(pi).T @ start_R)
+        if self.start_angle > pi:
+            self.start_angle -= tau
+        self.blend_from_current = bool(self.demo_results)
         self.capture_time = None
+        self.close_started = None
         self.hold_reason = None
         self.failure_time = None
+        self.trial_complete = False
+        self.rod_removed = False
         self.last_grip = self.grip_open
-        self.min_sigma = self.home_sigma
+        initial = jacobian_metrics(Jv, Jw)
+        self.min_sigma = initial.sigma_min
+        self.max_condition = initial.condition_number
+        self.max_extension = np.linalg.norm(self.trial_start_p)
+        self.min_rod_distance = np.inf
+        self.max_tracking_error = 0.0
         if self.rod is None:
-            self.rod = RodSimulation(self, BASELINE_TARGET, overrides)
+            self.rod = RodSimulation(self, BASELINE_TARGET, overrides, time_scale=TIME_SCALE)
         else:
             self.rod.reset(self, BASELINE_TARGET, overrides)
-        self.pgoal = self.rod.stop_position
+        self.reach_only = np.linalg.norm(self.rod.stop_position) > self.chain.reach_bound
+        self.pgoal = np.array(UNREACHABLE_REACH_TARGET) if self.reach_only else self.rod.stop_position
         self.configure_approach(overrides)
+        self.reference_configuration = json.dumps({
+            'start_joints': self.trial_start_q.tolist(), 'pregrasp': self.pregrasp.tolist(),
+            'approach_direction': self.approach_direction.tolist(),
+            'approach_s': self.T_MOVE * TIME_SCALE, 'closing_s': self.T_GRIP * TIME_SCALE,
+            'stabilization_s': self.stabilization_time * TIME_SCALE,
+            'rod_start': self.rod.initial_position.tolist(),
+            'rod_target': self.rod.stop_position.tolist(), 'tool_target': self.pgoal.tolist(),
+            'rod_velocity': (self.rod.translation_velocity / TIME_SCALE).tolist(),
+            'rod_translation_s': self.rod.translation_duration * TIME_SCALE,
+            'rod_phase': self.rod.initial_phase, 'rod_spin': self.rod.spin_rate / TIME_SCALE,
+            'rod_length': self.rod.rod_length, 'rod_diameter': self.rod.rod_diameter,
+        }, sort_keys=True)
         self.grip_closed = np.clip(
-            (OPEN_PAD_GAP - self.rod.rod_diameter) / 2.0, 0.0, FINGER_TRAVEL_LIMIT
+            (OPEN_PAD_GAP - self.rod.rod_diameter) / 2.0, 0.0, self.finger_travel_limit
         )
-        self.scenario_summary = f'scenario={name} target={self.pgoal.tolist()}'
+        self.scenario_summary = f'scenario={name} target={self.rod.stop_position.tolist()}'
         self.get_logger().info(f'{self.scenario_summary} status=started')
-        if max(np.linalg.norm(self.pgoal), np.linalg.norm(self.pregrasp)) > self.chain.reach_bound:
-            self.hold_arm('unreachable', f'target or pregrasp is beyond {self.chain.reach_bound:.2f} m')
+        if self.reach_only:
+            self.get_logger().info(
+                f'Unreachable rod beyond {self.chain.reach_bound:.2f} m; '
+                f'approaching via {self.pgoal.tolist()}'
+            )
 
     def configure_approach(self, overrides):
         """Read and validate the trajectory settings for the shared rod clock."""
@@ -231,46 +263,98 @@ class TrajectoryNode(Node):
         spin_rotation = Roty(angle)
         rotation = spin_rotation @ Rotz(yaw) @ Rotx(pi)
         angular = np.array([0.0, rate, 0.0]) + yaw_rate * spin_rotation[:, 2]
+        if self.blend_from_current:
+            blend, blend_rate = goto(min(elapsed, approach_time), approach_time, 0.0, 1.0)
+            angular -= blend_rate * self.start_angle * (rotation @ self.start_axis)
+            rotation = rotation @ Rotn(self.start_axis, (1.0 - blend) * self.start_angle)
         return rotation, angular
 
     def approach_reference(self, elapsed):
         """Use two cubic segments for a straight final approach into the pads."""
-        start, end, duration = self.p0, self.pgoal, self.T_MOVE
-        if self.rod is not None:
-            approach_time = self.T_MOVE - self.final_approach_time
-            if elapsed < approach_time:
-                end, duration = self.pregrasp, approach_time
-            else:
-                start, duration = self.pregrasp, self.final_approach_time
-                elapsed -= approach_time
+        approach_time = self.T_MOVE - self.final_approach_time
+        if elapsed < approach_time:
+            start, end, duration = self.trial_start_p, self.pregrasp, approach_time
+        else:
+            start, end, duration = self.pregrasp, self.pgoal, self.final_approach_time
+            elapsed -= approach_time
         s, sdot = goto(elapsed, duration, 0.0, 1.0)
         return start + (end - start) * s, (end - start) * sdot
 
     def arm_reference(self):
         """Return the current Cartesian and finger references."""
-        grip_velocity = 0.0
+        grip = self.grip_open
         if self.t < self.T_MOVE:
             pd, vd = self.approach_reference(self.t)
-            grip = self.grip_open
-            
+        elif self.reach_only:
+            direction = self.rod.stop_position - self.pgoal
+            advance = direction * min(1.0, MAX_REACH_ADVANCE / np.linalg.norm(direction))
+            duration = self.T_END - self.T_MOVE
+            s, sdot = goto(min(self.t - self.T_MOVE, duration), duration, 0.0, 1.0)
+            pd, vd = self.pgoal + s * advance, sdot * advance
         else:
-            pd = self.pgoal
-            vd = np.zeros(3)
-            tgripped = min(self.t - self.T_MOVE, self.T_GRIP)
-            (s1, s1dot) = goto(tgripped, self.T_GRIP, 0.0, 1.0)
-            grip = self.grip_open + (self.grip_closed - self.grip_open)*s1
-            if self.rod is not None:
-                grip_velocity = (self.grip_closed - self.grip_open) * s1dot
-        Rd, wd = (Reye(), np.zeros(3)) if self.rod is None else self.rod_grasp_orientation(self.t)
-        return pd, vd, Rd, wd, grip, grip_velocity
+            pd, vd = self.pgoal, np.zeros(3)
+        close_started = self.close_started
+        if close_started is not None and self.t >= close_started:
+            tgripped = min(self.t - close_started, self.T_GRIP)
+            s, _ = goto(tgripped, self.T_GRIP, 0.0, 1.0)
+            grip = self.grip_open + (self.grip_closed - self.grip_open) * s
+        Rd, wd = self.rod_grasp_orientation(self.t)
+        return pd, vd / TIME_SCALE, Rd, wd / TIME_SCALE, grip
 
-    @staticmethod
-    def sigma_min(Jv, Jw):
-        """Measure conditioning without changing the controller Jacobian."""
-        return np.linalg.svd(np.vstack((Jv / JACOBIAN_LENGTH, Jw)), compute_uv=False)[-1]
+    def command_arm(self, p, R, Jv, Jw, pd, Rd, vd, wd, speed_scale=1.0):
+        """Evaluate the pseudoinverse and integrate within the URDF bounds."""
+        twist = np.r_[vd + FEEDBACK_GAIN * ep(pd, p), wd + FEEDBACK_GAIN * eR(Rd, R)]
+        raw = pseudoinverse_velocity(Jv, Jw, twist)
+        if not np.all(np.isfinite(raw)):
+            raise FloatingPointError('nonfinite joint velocity')
+        q, qdot, rate_limited, position_limited = integrate_limited(
+            self.qd, raw, SIMULATION_STEP, self.urdf_speed_limits, self.chain.position_limits,
+            speed_scale,
+        )
+        self.qd = q
+        return qdot, raw, rate_limited, position_limited
+
+    def move_finger(self, target):
+        maximum_step = self.finger_speed_limit * SIMULATION_STEP
+        previous = self.last_grip
+        self.last_grip = np.clip(target, previous - maximum_step, previous + maximum_step)
+        return (self.last_grip - previous) / SIMULATION_STEP
+
+    def record_sample(self, qdot, vd, wd, tool_p, tool_R, tool_twist, metrics, grip_velocity,
+                      raw_qdot, rate_saturated=False, position_saturated=False):
+        """Log actual kinematics at the published arm sample, after capture checks."""
+        if grip_velocity < 0.0:
+            gripper_state = 'opening'
+        elif grip_velocity > 0.0:
+            gripper_state = 'closing'
+        elif self.last_grip == self.grip_open:
+            gripper_state = 'open'
+        elif self.last_grip >= self.grip_closed:
+            gripper_state = 'closed'
+        else:
+            gripper_state = 'holding_partial'
+        capture_status = self.hold_reason or ('captured' if self.capture_time is not None else 'pending')
+        row = [
+            self.t * TIME_SCALE, self.scenario_name, *self.qd, *qdot,
+            *raw_qdot, rate_saturated, position_saturated,
+            *self.pd, *tool_p, np.linalg.norm(self.pd - tool_p),
+            orientation_error_angle(self.Rd, tool_R), *vd, *wd, *tool_twist,
+            *metrics.singular_values, metrics.sigma_min, metrics.sigma_max,
+            metrics.condition_number, metrics.manipulability, metrics.rank, CHARACTERISTIC_LENGTH,
+            gripper_state, self.last_grip, grip_velocity, capture_status,
+            None if self.capture_time is None else self.capture_time * TIME_SCALE,
+            self.reference_configuration, self.conditioning_poor, self.conditioning_warning,
+            *self.urdf_speed_limits,
+            'continuous' if self.demo_trials else 'independent',
+            self.trial_status(), self.rod_distance,
+            np.linalg.norm(tool_p),
+        ]
+        path = self.csv_log.write(self.scenario_name, row)
+        if path is not None:
+            self.get_logger().info(f'Writing trial CSV to {path}')
 
     def result_message(self, status):
-        capture_time = 'none' if self.capture_time is None else f'{self.capture_time:.2f} s'
+        capture_time = 'none' if self.capture_time is None else f'{self.capture_time * TIME_SCALE:.1f} s'
         return (f'{self.scenario_summary} status={status} capture_time={capture_time} '
                 f'min_sigma={self.min_sigma:.5f}')
 
@@ -280,77 +364,127 @@ class TrajectoryNode(Node):
         self.failure_time = self.t
         self.get_logger().warning(f'{self.result_message(status)} ({reason})')
 
-    def show_status(self, header, text):
+    def show_status(self, header, text, metrics=None):
         """Refresh one text marker on the existing rod marker topic."""
+        if self.tick % 10 != 0 and self.status_label == text:
+            return
+        self.status_label = text
         marker = self.status_marker
-        if self.tick % 10 == 0 or marker.text != text:
-            marker.header = header
-            marker.text = text
-            self.rod.marker_pub.publish(marker)
+        color = (1.0, 1.0, 1.0)
+        if metrics is not None:
+            color = conditioning_color(metrics, self.conditioning_poor, self.conditioning_warning)
+            text += (f'\nMin sigma {metrics.sigma_min:.3g}   Condition {metrics.condition_number:.3g}'
+                     f'\nManipulability {metrics.manipulability:.3g}')
+        marker.header = header
+        marker.text = text
+        marker.color.r, marker.color.g, marker.color.b = color
+        self.rod.marker_pub.publish(marker)
 
     def trial_status(self):
+        if self.transition_tick is not None:
+            return 'RECOVER: ' + self.hold_reason if self.hold_reason else 'RELEASE'
         if self.hold_reason is not None:
-            return f'Unsuccessful ({self.hold_reason.replace("_", " ")})'
+            return 'TIMEOUT' if self.hold_reason == 'timeout' else f'Unsuccessful: {self.hold_reason}'
+        if self.reach_only:
+            return 'Unreachable interception: reaching toward workspace boundary'
         if self.capture_time is not None:
-            since_capture = self.t - self.capture_time
-            if min(0.4, self.stabilization_time / 2.0) <= since_capture < self.stabilization_time:
-                return 'Stabilizing'
-            return f'Captured at {self.capture_time:.2f} s'
-        if self.t < self.T_MOVE - self.final_approach_time:
-            return 'Approaching'
-        if self.T_MOVE <= self.t < self.T_MOVE + self.T_GRIP:
-            return 'Closing gripper'
-        return 'Tracking'
+            elapsed = self.t - self.capture_time
+            if 0.02 <= elapsed < self.stabilization_time:
+                return 'STABILIZE'
+            return f'CAPTURED at {self.capture_time * TIME_SCALE:.1f} s'
+        if self.close_started is not None:
+            return 'CLOSE'
+        return 'APPROACH' if self.t < self.T_MOVE - self.final_approach_time else 'TRACK'
 
-    def finish_trial_if_ready(self, header):
-        """Record the outcome and remove the rod before any reset motion."""
+    def finish_trial_if_ready(self):
+        """Start release or recovery after a finite attempt, once per target."""
         if self.hold_reason is not None:
-            if self.t < max(self.failure_time, self.rod.translation_duration) + RESULT_DISPLAY_TIME:
+            if self.last_grip == self.grip_open and self.t < self.failure_time + RESULT_DISPLAY_TIME:
                 return
-        elif self.capture_time is None or self.t < (
-            self.capture_time + self.stabilization_time + RESULT_DISPLAY_TIME
-        ):
+        elif (not self.demo_trials or self.capture_time is None
+              or self.t < self.capture_time + self.stabilization_time + RESULT_DISPLAY_TIME):
             return
 
-        result = self.hold_reason or 'captured'
-        self.demo_results.append((self.scenario_name, result, self.capture_time))
-        self.rod.remove_marker(header)
-        if len(self.demo_results) == len(self.demo_trials):
-            captured = sum(status == 'captured' for _, status, _ in self.demo_results)
+        if self.reach_only:
+            self.get_logger().info(
+                f'{self.scenario_summary} min_sigma={self.min_sigma:.5f} '
+                f'max_condition={self.max_condition:.2f} max_extension={self.max_extension:.3f} m '
+                f'max_tracking_error={self.max_tracking_error:.4f} m '
+                f'min_rod_distance={self.min_rod_distance:.3f} m'
+            )
+        self.transition_tick = self.tick
+        self.transition_grip = self.last_grip
+        self.retreat_start, self.retreat_rotation, _, _ = self.chain.fkin(self.qd)
+        self.retreat_duration = RETREAT_DURATION if self.hold_reason else 0.0
+        if self.hold_reason:
+            away = self.retreat_start - self.rod.stop_position
+            norm = np.linalg.norm(away)
+            self.retreat_delta = RETREAT_DISTANCE * away / norm if norm > 1e-9 else np.zeros(3)
+
+    def update_transition(self, header):
+        """Release the marker and move slightly away from a failed grasp target."""
+        elapsed = (self.tick - self.transition_tick) * REFERENCE_STEP
+        s, _ = goto(min(elapsed, RELEASE_DURATION), RELEASE_DURATION, 0.0, 1.0)
+        grip_velocity = self.move_finger((1.0 - s) * self.transition_grip)
+        p, R, Jv, Jw = self.chain.fkin(self.qd)
+        pd, Rd, vd, wd = p, R, np.zeros(3), np.zeros(3)
+        qdot = raw = np.zeros_like(self.qd)
+        rate_limited = position_limited = False
+        if elapsed >= RELEASE_DURATION:
+            if not self.rod_removed:
+                self.rod.remove_marker(header)
+                self.rod.tool_rod = None
+                self.rod_removed = True
+            if self.retreat_duration > 0.0:
+                t = min(elapsed - RELEASE_DURATION, self.retreat_duration)
+                s, sdot = goto(t, self.retreat_duration, 0.0, 1.0)
+                pd = self.retreat_start + s * self.retreat_delta
+                Rd, vd = self.retreat_rotation, sdot * self.retreat_delta / TIME_SCALE
+                try:
+                    qdot, raw, rate_limited, position_limited = self.command_arm(
+                        p, R, Jv, Jw, pd, Rd, vd, wd
+                    )
+                except (np.linalg.LinAlgError, FloatingPointError) as error:
+                    self.get_logger().warning(f'Retreat stopped at last valid pose ({error})')
+                    self.retreat_duration = 0.0
+
+        self.pd, self.Rd = pd, Rd
+        self.publish_arm(header, qdot, vd, wd, grip_velocity)
+        p, R, Jv, Jw = self.chain.fkin(self.qd)
+        twist = np.r_[Jv @ qdot, Jw @ qdot]
+        if not self.rod_removed and self.tick % 2 == 0:
+            self.rod.update(self.t, header, T_from_Rp(R, p), twist)
+        metrics = jacobian_metrics(Jv, Jw)
+        if self.csv_log is not None:
+            self.rod_distance = None
+            self.record_sample(qdot, vd, wd, p, R, twist, metrics, grip_velocity,
+                               raw, rate_limited, position_limited)
+        self.show_status(header, f'{self.scenario_name} | pseudoinverse\n{self.trial_status()}', metrics)
+
+        pause = self.demo_pause if self.demo_trials else 0.0
+        if elapsed < RELEASE_DURATION + self.retreat_duration + pause:
+            return
+        self.transition_tick = None
+        if self.csv_log is not None:
+            self.csv_log.close()
+        if not self.demo_trials:
+            self.trial_complete = True
+            self.demo_summary = f'{self.scenario_name} | unsuccessful\nRecovery complete'
+            return
+        self.demo_results.append((
+            self.scenario_name, self.hold_reason or 'captured',
+            None if self.capture_time is None else self.capture_time * TIME_SCALE,
+        ))
+        if len(self.demo_results) < len(self.demo_trials):
+            name = self.demo_trials[len(self.demo_results)]
+            self.trial_start_tick = self.tick + 1
+            self.start_trial(name, SCENARIOS[name])
+        else:
+            self.trial_complete = True
+            captured = sum(reason == 'captured' for _, reason, _ in self.demo_results)
             missed = len(self.demo_results) - captured
             self.demo_summary = f'Demo complete\n{captured} captured, {missed} unsuccessful'
-            details = []
-            for name, status, time in self.demo_results:
-                timestamp = 'none' if time is None else f'{time:.2f} s'
-                details.append(f'{name}: {status}, capture_time={timestamp}')
-            self.get_logger().info(f'Demo complete: {captured} captured, {missed} unsuccessful. '
-                                   + '; '.join(details))
-            self.show_status(header, self.demo_summary)
-        else:
-            self.reset_tick = self.tick
-            self.reset_q = self.qd.copy()
-            self.reset_grip = self.last_grip
-
-    def update_reset(self, header):
-        """Animate a simulated return to home, then start the next trial."""
-        elapsed = (self.tick - self.reset_tick) * self.dt
-        next_scenario = self.demo_trials[len(self.demo_results)]
-        if elapsed >= RESET_DURATION + self.demo_pause:
-            self.reset_tick = None
-            self.trial_start_tick = self.tick
-            self.start_trial(next_scenario, SCENARIOS[next_scenario])
-            return False
-
-        s, sdot = goto(min(elapsed, RESET_DURATION), RESET_DURATION, 0.0, 1.0)
-        delta = self.q0 - self.reset_q
-        grip_delta = self.grip_open - self.reset_grip
-        self.qd = self.reset_q + s * delta
-        self.last_grip = self.reset_grip + s * grip_delta
-        qdot = sdot * delta
-        self.pd, self.Rd, Jv, Jw = self.chain.fkin(self.qd)
-        self.publish_arm(header, qdot, Jv @ qdot, Jw @ qdot, sdot * grip_delta)
-        self.show_status(header, f'Next: {next_scenario}\nResetting independent trial (simulation)')
-        return True
+            self.get_logger().info(f'{self.demo_summary}: {self.demo_results}')
 
     def publish_arm(self, header, qdot, vd, wd, grip_velocity):
         """Publish arm state and Cartesian references with one shared stamp."""
@@ -368,105 +502,109 @@ class TrajectoryNode(Node):
     def update(self):
         # Fixed simulation step with one ROS timestamp for all outputs.
         self.tick += 1
-        header = Header(stamp=self.get_clock().now().to_msg(), frame_id='world')
-        if self.demo_trials and len(self.demo_results) == len(self.demo_trials):
+        stamp = Time(nanoseconds=round((1.0 + self.tick * SIMULATION_STEP) * 1e9)).to_msg()
+        self.pubclock.publish(ClockMessage(clock=stamp))
+        header = Header(stamp=stamp, frame_id='world')
+        if self.trial_complete:
             self.publish_arm(header, np.zeros_like(self.qd), np.zeros(3), np.zeros(3), 0.0)
             self.show_status(header, self.demo_summary)
             return
-        if self.reset_tick is not None and self.update_reset(header):
-            return
         trial_tick = self.tick - self.trial_start_tick
-        self.t = trial_tick * self.dt
-
-        if self.rod is None and self.t > self.T_END:
-            self.future.set_result("Trajectory has ended")
+        self.t = trial_tick * REFERENCE_STEP
+        if self.transition_tick is not None:
+            self.update_transition(header)
             return
 
         (p, R, Jv, Jw) = self.chain.fkin(self.qd)
-        if self.rod is not None and self.hold_reason is None:
-            self.min_sigma = min(self.min_sigma, self.sigma_min(Jv, Jw))
-            if self.capture_time is None and self.t > self.T_END:
-                self.hold_arm('timeout', 'grasp contact checks failed before the deadline')
+        if self.hold_reason is None and self.capture_time is None and self.t > self.T_END:
+            reason = ('reach ended with the rod outside the workspace' if self.reach_only
+                      else 'grasp contact checks failed before the deadline')
+            self.hold_arm('timeout', reason)
 
+        raw_qdot = qdot = np.zeros_like(self.qd)
+        rate_saturated = position_saturated = False
         if self.hold_reason is None:
-            pd, vd, Rd, wd, grip, grip_velocity = self.arm_reference()
-            p_ref, R_ref = (self.pd, self.Rd) if self.rod is None else (pd, Rd)
-            xr = np.concatenate((vd + self.lam * ep(p_ref, p),
-                                 wd + self.lam * eR(R_ref, R)))
-            qcdot = np.linalg.pinv(np.vstack((Jv, Jw))) @ xr
-            qc = self.qd + self.dt * qcdot
-            if self.rod is not None:
-                lower, upper = self.chain.position_limits.T
-                if not np.all(np.isfinite(qc) & (lower <= qc) & (qc <= upper)):
-                    self.hold_arm('joint_limit', 'next joint command is invalid or outside the URDF limits')
+            pd, vd, Rd, wd, grip = self.arm_reference()
+            speed_scale = 1.0
+            if self.capture_time is None and self.t >= self.T_END - TIMEOUT_BRAKE:
+                speed_scale, _ = goto(max(self.T_END - self.t, 0.0), TIMEOUT_BRAKE, 0.0, 1.0)
+            try:
+                qdot, raw_qdot, rate_saturated, position_saturated = self.command_arm(
+                    p, R, Jv, Jw, pd, Rd, vd, wd, speed_scale
+                )
+            except (np.linalg.LinAlgError, FloatingPointError) as error:
+                self.hold_arm('numerical_error', str(error))
 
         if self.hold_reason is not None:
-            qc, qcdot = self.qd, np.zeros_like(self.qd)
-            pd, Rd = p, R
-            vd, wd = np.zeros(3), np.zeros(3)
-            grip, grip_velocity = self.last_grip, 0.0
+            pd, Rd, vd, wd, grip = p, R, np.zeros(3), np.zeros(3), self.last_grip
 
-        self.qd = qc
-        self.pd = pd
-        self.Rd = Rd
-        self.last_grip = grip
-        self.publish_arm(header, qcdot, vd, wd, grip_velocity)
+        self.pd, self.Rd = pd, Rd
+        tool_p, tool_R, tool_Jv, tool_Jw = self.chain.fkin(self.qd)
+        tool_twist = np.r_[tool_Jv @ qdot, tool_Jw @ qdot]
+        metrics = jacobian_metrics(tool_Jv, tool_Jw)
+        self.min_sigma = min(self.min_sigma, metrics.sigma_min)
+        self.max_condition = max(self.max_condition, metrics.condition_number)
+        self.max_extension = max(self.max_extension, np.linalg.norm(tool_p))
+        self.max_tracking_error = max(self.max_tracking_error, np.linalg.norm(pd - tool_p))
+        world_tool = T_from_Rp(tool_R, tool_p)
+        if self.rod.tool_rod is None:
+            world_rod, rod_linear, rod_angular = self.rod.free_state(self.t)
+        else:
+            world_rod = world_tool @ self.rod.tool_rod
+        self.rod_distance = np.linalg.norm(world_rod[:3, 3] - tool_p)
+        self.min_rod_distance = min(self.min_rod_distance, self.rod_distance)
 
-        # Evaluate contact at the published joint state and use its timestamp
-        # for the rod pose, twist and marker. Publish the rod at 50 Hz.
-        if self.rod is not None and trial_tick % 2 == 0:
-            tool_p, tool_R, tool_Jv, tool_Jw = self.chain.fkin(qc)
-            tool_twist = np.vstack((tool_Jv, tool_Jw)) @ qcdot
-            closing_finished = (
-                self.hold_reason is None and self.T_MOVE + self.T_GRIP <= self.t <= self.T_END
-            )
-            if self.rod.update(
-                self.t, header, T_from_Rp(tool_R, tool_p), tool_twist,
-                finger_travel=grip if closing_finished else None
-            ):
+        closure_complete = False
+        if self.hold_reason is None and self.capture_time is None and self.t >= self.T_MOVE:
+            ready = (grasp_ready(world_tool, tool_twist, world_rod, rod_linear, rod_angular,
+                                 Rd, wd, 1.0 / TIME_SCALE)
+                     and capture_transform(world_tool, world_rod, self.rod.rod_length,
+                                           self.rod.rod_diameter, self.grip_closed) is not None)
+            if self.close_started is None and ready:
+                self.close_started = self.t
+            elif self.close_started is not None:
+                if not ready:
+                    self.hold_arm('alignment_lost', 'grasp readiness lost during closure')
+                    grip = self.last_grip
+                else:
+                    closure_complete = self.t + 1e-9 >= self.close_started + self.T_GRIP
+
+        grip_velocity = self.move_finger(grip)
+        self.publish_arm(header, qdot, vd, wd, grip_velocity)
+        if trial_tick % 2 == 0 or closure_complete:
+            finger = self.last_grip if closure_complete and self.last_grip == self.grip_closed else None
+            if self.rod.update(self.t, header, world_tool, tool_twist, finger):
                 self.capture_time = self.t
-                grasp_sigma = self.sigma_min(tool_Jv, tool_Jw)
-                self.min_sigma = min(self.min_sigma, grasp_sigma)
                 self.get_logger().info(
-                    f'{self.result_message("captured")} grasp_sigma={grasp_sigma:.5f}'
+                    f'{self.result_message("captured")} grasp_sigma={metrics.sigma_min:.5f}'
                 )
         if self.capture_time is not None and self.hold_reason is None:
             end = self.capture_time + self.stabilization_time
-            if (trial_tick - 1) * self.dt < end <= self.t:
+            if (trial_tick - 1) * REFERENCE_STEP < end <= self.t:
                 self.get_logger().info(self.result_message('stabilized'))
-        if self.rod is not None:
-            self.show_status(header, f'{self.scenario_name}\n{self.trial_status()}')
-            if self.demo_trials:
-                self.finish_trial_if_ready(header)
+
+        if self.csv_log is not None:
+            self.record_sample(qdot, vd, wd, tool_p, tool_R, tool_twist, metrics, grip_velocity,
+                               raw_qdot, rate_saturated, position_saturated)
+        self.show_status(header, f'{self.scenario_name} | pseudoinverse\n{self.trial_status()}', metrics)
+        self.finish_trial_if_ready()
 
 
-#
-#  Main Code
-#
 def main(args=None):
-    # Initialize ROS.
+    """Run the rod interception node until shutdown."""
     rclpy.init(args=args)
+    trajectory = None
+    try:
+        trajectory = TrajectoryNode('trajectory')
+        rclpy.spin(trajectory)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if trajectory is not None:
+            trajectory.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
-    # Create a future object to signal when the trajectory ends.
-    future = Future()
 
-    # Initialize the trajectory generator node.
-    trajectory = TrajectoryNode('trajectory', future)
-
-    # Spin, meaning keep running (taking care of the timer callbacks
-    # and message passing), until interrupted or the trajectory is
-    # complete (as signaled by the future object).
-    rclpy.spin_until_future_complete(trajectory, future)
-
-    # Report the reason for shutting down.
-    if future.done():
-        trajectory.get_logger().info("Stopping: " + future.result())
-    else:
-        trajectory.get_logger().info("Stopping: Interrupted")
-
-    # Shutdown the node and ROS.
-    trajectory.shutdown()
-    rclpy.shutdown()
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

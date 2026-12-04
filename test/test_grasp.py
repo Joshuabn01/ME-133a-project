@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from me133a_project.grasp import capture_transform
+from me133a_project.grasp import capture_transform, grasp_ready
 
 
 LENGTH = 1.50
@@ -53,3 +53,23 @@ def test_capture_rejects_invalid_grasp(angle, center, diameter, finger_travel):
     assert capture_transform(
         np.eye(4), transform(angle, center), LENGTH, diameter, finger_travel
     ) is None
+
+
+@pytest.mark.parametrize('condition', ['ready', 'position', 'orientation', 'linear', 'angular'])
+def test_readiness_requires_all_four_conditions(condition):
+    tool = transform(0.0, [0.0, 0.0, 0.0])
+    rod = tool.copy()
+    desired_rotation = tool[:3, :3].copy()
+    rod_v = np.array([0.01, 0.0, 0.0])
+    rod_w = np.array([0.0, 0.02, 0.0])
+    tool_twist = np.r_[rod_v, rod_w]
+    if condition == 'position':
+        tool[0, 3] = 0.02
+    elif condition == 'orientation':
+        tool[:3, :3] = transform(0.1, [0.0, 0.0, 0.0])[:3, :3]
+    elif condition == 'linear':
+        tool_twist[0] += 0.002
+    elif condition == 'angular':
+        tool_twist[4] += 0.004
+    assert bool(grasp_ready(tool, tool_twist, rod, rod_v, rod_w,
+                            desired_rotation, rod_w, 1.0 / 50.0)) == (condition == 'ready')

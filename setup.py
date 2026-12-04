@@ -1,15 +1,11 @@
 from setuptools import find_packages, setup
-from glob import glob
 
 package_name = 'me133a_project'
 
-# Create a mapping of other files to be copied in the src -> install
-# build.  This is a list of tuples.  The first entry in the tuple is
-# the install folder into which to place things.  The second entry is
-# a list of files to place into that folder.
 otherfiles = [
-    ('share/' + package_name + '/launch', glob('launch/*')),
-    ('share/' + package_name + '/urdf',   glob('urdf/*')),
+    ('share/' + package_name + '/launch',
+     ['launch/canadarm.launch.py', 'launch/canadarm_view.launch.py']),
+    ('share/' + package_name + '/urdf', ['urdf/canadarm2.urdf']),
     ('share/' + package_name + '/rviz',   ['rod_visualization.rviz']),
 ]
 

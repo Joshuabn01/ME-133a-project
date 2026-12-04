@@ -24,14 +24,15 @@ def finite_parameter(node, name, default, overrides=None):
 
 class RodSimulation:
 
-    def __init__(self, node, stop_position=(0.3, 0.0, 0.4), overrides=None):
+    def __init__(self, node, stop_position=(0.3, 0.0, 0.4), overrides=None, time_scale=1):
+        self.time_scale = time_scale
         self.reset(node, stop_position, overrides)
         self.pose_pub = node.create_publisher(PoseStamped, '/rod/pose', 10)
         self.twist_pub = node.create_publisher(TwistStamped, '/rod/twist', 10)
         self.marker_pub = node.create_publisher(Marker, '/rod/marker', 10)
 
     def reset(self, node, stop_position, overrides):
-        """Load an independent trial while keeping the existing publishers."""
+        """Load the next target while keeping the existing publishers."""
         def parameter(name, default):
             return finite_parameter(node, name, default, overrides)
 
@@ -51,7 +52,7 @@ class RodSimulation:
                 'must equal rod_intercept_position'
             )
         self.initial_phase = parameter('rod_initial_phase', 0.0)
-        self.spin_rate = parameter('rod_spin_rate', 1.0)  # rad/s about world Y
+        self.spin_rate = parameter('rod_spin_rate', 1.0)  # rad per playback second, world Y
         if not math.isfinite(self.phase_at(self.translation_duration)):
             raise ValueError('rod_initial_phase and rod_spin_rate must give a finite translation-end phase')
         self.rod_length = parameter('rod_length', 1.50)  # m
@@ -84,8 +85,8 @@ class RodSimulation:
         marker.action = Marker.ADD
         marker.scale.x = marker.scale.y = marker.scale.z = 1.0
         marker.color.a = 1.0
-        # Refresh at 50 Hz and clear the marker if the publisher stops.
-        marker.lifetime.sec = 1
+        # Keep the marker visible between updates on either timeline.
+        marker.lifetime.sec = self.time_scale
 
         red = ColorRGBA(r=0.90, g=0.10, b=0.10, a=1.0)
         blue = ColorRGBA(r=0.16, g=0.40, b=1.0, a=1.0)
@@ -124,17 +125,21 @@ class RodSimulation:
             marker.colors.extend([red] * 3 + [blue] * 3)
         return marker
 
+    def free_state(self, elapsed):
+        """Return the free rod transform and world-frame twist at this sample."""
+        translating = elapsed < self.translation_duration
+        center = self.stop_position
+        if translating:
+            center = self.initial_position + self.translation_velocity * elapsed
+        linear = self.translation_velocity if translating else np.zeros(3)
+        return (T_from_Rp(Roty(self.phase_at(elapsed)), center),
+                linear / self.time_scale, np.array([0.0, self.spin_rate / self.time_scale, 0.0]))
+
     def update(self, elapsed, header, world_tool=None, tool_twist=None, finger_travel=None):
         """Publish one sample and report whether the rod attached on this step."""
         captured = False
         if self.tool_rod is None:
-            translating = elapsed < self.translation_duration
-            center = self.stop_position
-            if translating:
-                center = self.initial_position + self.translation_velocity * elapsed
-            world_rod = T_from_Rp(Roty(self.phase_at(elapsed)), center)
-            linear = self.translation_velocity if translating else np.zeros(3)
-            angular = np.array([0.0, self.spin_rate, 0.0])
+            world_rod, linear, angular = self.free_state(elapsed)
             if finger_travel is not None:
                 self.tool_rod = capture_transform(
                     world_tool, world_rod, self.rod_length, self.rod_diameter, finger_travel

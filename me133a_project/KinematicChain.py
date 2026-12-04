@@ -1,382 +1,121 @@
-'''KinematicChain.py
-
-   This is a skeleton for Kinematic Chains (HW5 Problem 5/6).
-
-   chain = KinematicChain(node, basefame, tipframe, expectedjointnames)
-
-      Initialize the kinematic chain, reading from the URDF message on
-      the topic '/robot_description', sent by the robot_state_publisher.
-      Determine the kinematic steps walking from the baseframe to the
-      tipframe.  This expects the active joints to match the given names.
-
-   chain.report()
-
-      Simply report the content of the kinematic chain (all steps)
-
-   (ptip, Rtip, Jv, Jw) = chain.fkin(q)
-
-      Compute the forward kinematics and return the results.
-
-
-   Node:        As called
-   Subscribe:   /robot_description      std_msgs/String
-
-'''
+"""Forward kinematics and geometric Jacobian for a chain in the robot URDF."""
 
 import enum
-import rclpy
+from time import monotonic
+
 import numpy as np
-
-from rclpy.node                 import Node
-from rclpy.qos                  import QoSProfile, DurabilityPolicy
-from std_msgs.msg               import String
-from urdf_parser_py.urdf        import Robot
-
-# Grab the Utilities
-from utils.TransformHelpers     import *
-
-
-######################################################################
-#################  HELPER CODE - FEEL FREE TO SKIP  ##################
-######################################################################
-#
-#   Helper Functions: Report info and trigger an error
-#
-#   This uses the given Node's logger to post information (print) or
-#   trigger an error.
-#
-def info(node, string):
-    node.get_logger().info("KinematicChain: " + string)
-
-def error(node, string):
-    node.get_logger().error("KinematicChain: " + string)
-    raise Exception(string)
+import rclpy
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import String
+from urdf_parser_py.urdf import Robot
+from utils.TransformHelpers import (
+    R_from_T, Reye, Rotn, T_from_Rp, T_from_URDF_origin, Teye, cross, n_from_URDF_axis,
+    p_from_T, pzero,
+)
 
 
-#
-#   Helper Function: Read URDF's HTML from /robot_description
-#
-#   This uses the given Node to read the URDF's HTML desctiption from
-#   the standard /robot_description topic.
-#
-def read_HTML(node):
-    # Report the action.
-    info(node, "Waiting for the URDF to be published...")
+def read_urdf(node):
+    """Read the latched robot description with a finite startup timeout."""
+    xml = None
 
-    # Define the variable to receive the html and a callback function
-    # to place the message content there.
-    html = None
-    def callback(msg):
-        nonlocal html
-        html = msg.data
+    def receive(msg):
+        nonlocal xml
+        xml = msg.data
 
-    # Create a temporary subscriber to receive the URDF.  We use the
-    # TRANSIENT_LOCAL durability, so that we see the last message
-    # already published (if any).
-    topic   = '/robot_description'
-    quality = QoSProfile(durability=DurabilityPolicy.TRANSIENT_LOCAL, depth=1)
-    sub     = node.create_subscription(String, topic, callback, quality)
-
-    # Wait for the message.
-    while html is None:
-        rclpy.spin_once(node)
-
-    # Destroy the subscriber and return the html!
-    node.destroy_subscription(sub)
-    return html
+    qos = QoSProfile(durability=DurabilityPolicy.TRANSIENT_LOCAL, depth=1)
+    subscription = node.create_subscription(String, '/robot_description', receive, qos)
+    deadline = monotonic() + 15.0
+    try:
+        while xml is None and monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.1)
+    finally:
+        node.destroy_subscription(subscription)
+    if xml is None:
+        raise TimeoutError('No robot URDF received on /robot_description in 15 seconds')
+    return Robot.from_xml_string(xml)
 
 
-#
-#   Helper Function: Parse HTML into the kinematic chain steps
-#
-#   Parse the given HTML to find the kinematic chain steps from
-#   baseframe to tipframe.  It uses the given node to report problems
-#   and errors.
-#
-def parse_HTML(node, html, baseframe, tipframe):
-    # Convert the URDF string into a Robot object and report.
-    robot = Robot.from_xml_string(html)
-    info(node, f"Proccessing URDF for robot '{robot.name}'")
-    info(node, f"Building chain from '{baseframe}' to '{tipframe}'")
-
-    # Prepare the empty chain (list of kinematic steps).
-    chain = []
-
-    # Parse the Robot object into a list of URDF steps from the base
-    # frame to the tip frame.  Search backwards, from the tip to the
-    # base, as the robot could be a tree structure: while a parent may
-    # have multiple children, every child has only one parent.  The
-    # resulting chain of steps is unique.
-    frame = tipframe
-    while (frame != baseframe):
-        # Look for the URDF joint to the parent frame.
-        joints = [j for j in robot.joints if j.child == frame]
-        if len(joints) == 0:
-            error(node, f"Unable find joint connecting to '{frame}'")
-        elif len(joints) != 1:
-            error(node, f"Unable find unique joint connecting to '{frame}'")
-        joint = joints[0]
-
-        # Find the parent frame.
-        if (joint.parent == frame):
-            error(node, f"Joint '{joint.name}' connects '{frame}' to itself")
-        frame = joint.parent
-
-        # Check the type (use the above enumeration)
-        if  (joint.type == 'revolute' or
-             joint.type == 'continuous'):  type = JointType.REVOLUTE
-        elif joint.type == 'prismatic':    type = JointType.LINEAR
-        elif joint.type == 'fixed':        type = JointType.FIXED
-        else:
-            error(node, f"Joint '{joint.name}' has unknown type '{joint.type}'")
-
-        # Check that the axis is normalized (of axis is expected).
-        if type is JointType.FIXED:
-            nlocal = None
-        else:
-            nlocal = n_from_URDF_axis(joint.axis)
-            mag = np.sqrt(np.inner(nlocal, nlocal))
-            if abs(mag - 1) > 1e-6:
-                info(node, f"WARNING Joint '{joint.name}' axis normalized")
-            nlocal = nlocal / mag
-
-        # Grab the shift (or identity if none specified).
-        if joint.origin is None:
-            info(node, f"WARNING Joint '{joint.name}' has no <origin>")
-            Tshift = Teye()
-        else:
-            Tshift = T_from_URDF_origin(joint.origin)
-
-        # Convert the collected information into a single URDF step.
-        # Note the axis (nlocal) is meaningless for a fixed joint.
-        limits = (-np.inf, np.inf)
-        if joint.type in ('revolute', 'prismatic') and joint.limit is not None:
-            limits = (joint.limit.lower, joint.limit.upper)
-        chain.insert(0, URDFStep(
-            name=joint.name, type=type, Tshift=Tshift, nlocal=nlocal, limits=limits))
-
-    # Return the chain.
-    return chain
-
-
-######################################################################
-############################  MAIN CODE  #############################
-######################################################################
-#
-#   Single URDF Step
-#
-#   This captures a single step from one frame to the next.  It be of type:
-#
-#     FIXED     Just a fixed T-matrix shift, nothing moving, not an active DOF.
-#     REVOLUTE  A fixed T-matrix shift, followed by a rotation about an axis.
-#     LINEAR    A fixed T-matrix shift, followed by a transation along an axis.
-#
-#   It contains several pieces of permanent data (coming from the URDF):
-#
-#     name      String showing the name
-#     type      One of the above
-#     Tshift    Fixed shift: Transform of this frame w.r.t. previous frame
-#     nlocal    Joint axis (if applicable) in this local frame
-#
-#   We also add information how this relates to the active joints:
-#
-#     dof       If an active dof (not FIXED), the dof number
-#
-#   And this provides repr() and str() methods to display this information.
-#
-
-# Define the joint types.
 class JointType(enum.Enum):
-    FIXED    = 0
+    FIXED = 0
     REVOLUTE = 1
-    LINEAR   = 2
-
-# Define a single step in the URDF (kinematic chain).
-class URDFStep():
-    def __init__(self, name, type, Tshift, nlocal, limits=(-np.inf, np.inf)):
-        # Store the permanent/fixed/URDF data.
-        self.name   = name      # Joint name
-        self.type   = type      # Joint type (per above enumeration)
-        self.Tshift = Tshift    # Fixed transform w.r.t. previous frame
-        self.nlocal = nlocal    # Joint axis in this local frame
-        self.limits = limits    # Position limits in radians or meters
-
-        # Match against the joint numbers
-        self.dof    = None      # Joint DOF number (or None if FIXED)
-
-    # Return a compact representation
-    def __repr__(self):
-        return ((f"{self.type.name:8} ") +
-                (" "*6 if self.dof is None else f"DOF #{self.dof}") +
-                (f" '{self.name}'"))
-
-    # Return a complete multi-line description
-    def __str__(self, prefix="step."):
-        space = " " * (len(prefix) + 8)
-        shift = str(self.Tshift).replace("\n", "\n" + space)
-        return (
-            "-" * (len(prefix) + 31) + "\n" +
-            f"{prefix}name    '{self.name}'\n" +
-            f"{prefix}type    {self.type.name}\n" +
-            f"{prefix}Tshift  {shift}\n" +
-            f"{prefix}nlocal  {str(self.nlocal)}\n" +
-            f"{prefix}dof     {str(self.dof)}\n")
+    LINEAR = 2
 
 
-#
-#   Kinematic Chain Object
-#
-#   This stores the information provided by the URDF in the form of
-#   kinematic chain (list of steps).  In particular, see the fkin()
-#   function, as it walks up the chain to determine the transforms.
-#
+class URDFStep:
+    def __init__(self, joint):
+        self.name = joint.name
+        self.type = {
+            'fixed': JointType.FIXED, 'revolute': JointType.REVOLUTE,
+            'continuous': JointType.REVOLUTE, 'prismatic': JointType.LINEAR,
+        }[joint.type]
+        self.Tshift = Teye() if joint.origin is None else T_from_URDF_origin(joint.origin)
+        self.nlocal = None
+        self.limits = (-np.inf, np.inf)
+        self.dof = None
+        if self.type is not JointType.FIXED:
+            axis = n_from_URDF_axis(joint.axis)
+            magnitude = np.linalg.norm(axis)
+            if not np.isfinite(magnitude) or magnitude == 0.0:
+                raise ValueError(f'Invalid axis for URDF joint {self.name}')
+            self.nlocal = axis / magnitude
+            if joint.type != 'continuous' and joint.limit is not None:
+                lower = -np.inf if joint.limit.lower is None else joint.limit.lower
+                upper = np.inf if joint.limit.upper is None else joint.limit.upper
+                self.limits = (lower, upper)
 
-# Define the full kinematic chain
-class KinematicChain():
-    # Initialization - load the URDF and set up the chain.
+
+class KinematicChain:
     def __init__(self, node, baseframe, tipframe, expectedjointnames):
-        # Store the node (so we can properly report errors later).
-        self.node = node
-
-        # Read the URDF's HTML description.
-        html = read_HTML(node)
-
-        # Parse the HTML to find the kinematic chain steps.
-        self.chain = parse_HTML(node, html, baseframe, tipframe)
-        self.steps = len(self.chain)
-
-        # Set/count the active DOF numbers, walking up the chain.
-        dof = 0
-        for step in self.chain:
-            if step.type == JointType.FIXED:
-                step.dof = None         # Skip fixed steps.
-            else:
-                step.dof = dof          # Mark the active dof number
-                dof += 1                # Increment the dof number
-        self.dofs = dof
-        self.position_limits = np.array([s.limits for s in self.chain if s.dof is not None])
-        # Triangle-inequality bound on the tip distance from the base frame.
+        joints = read_urdf(node).joints
+        self.urdf_limits = {joint.name: joint.limit for joint in joints}
+        reversed_chain = []
+        frame = tipframe
+        visited = set()
+        while frame != baseframe:
+            parents = [joint for joint in joints if joint.child == frame]
+            if len(parents) != 1 or frame in visited:
+                raise ValueError(f'Cannot trace a unique URDF chain from {tipframe} to {baseframe}')
+            visited.add(frame)
+            joint = parents[0]
+            reversed_chain.append(URDFStep(joint))
+            frame = joint.parent
+        self.chain = list(reversed(reversed_chain))
+        moving = [step for step in self.chain if step.type is not JointType.FIXED]
+        if [step.name for step in moving] != list(expectedjointnames):
+            raise ValueError(f'URDF chain must match the arm joint order {list(expectedjointnames)}')
+        for index, step in enumerate(moving):
+            step.dof = index
+        self.dofs = len(moving)
+        self.position_limits = np.array([step.limits for step in moving])
+        # Triangle-inequality bound on distance from the base to the tip.
         self.reach_bound = sum(
-            np.linalg.norm(s.Tshift[:3, 3])
-            + (max(abs(lo) for lo in s.limits) if s.type == JointType.LINEAR else 0.0)
-            for s in self.chain
+            np.linalg.norm(step.Tshift[:3, 3])
+            + (max(abs(limit) for limit in step.limits) if step.type is JointType.LINEAR else 0.0)
+            for step in self.chain
         )
-        info(node, "URDF has %d steps, %d active DOFs:" %
-             (self.steps, self.dofs))
 
-        # Report the steps we found.
-        for (i, step) in enumerate(self.chain):
-            info(node, "Step #%d %s" % (i, repr(step)))
-
-        # Confirm the active joint names matches the expectation.
-        jointnames = [s.name for s in self.chain if s.type != JointType.FIXED]
-        if jointnames != list(expectedjointnames):
-            error(node, "Chain does not match the expected names: " +
-                  str(expectedjointnames))
-
-
-    # Report the details of the chain (of each step).
-    def report(self):
-        info(self.node, ("The chain steps are:\n" +
-                         "".join(str(step) for step in self.chain)))
-
-
-    # Compute the forward kinematics!
     def fkin(self, q):
-        # Check the number of joints
-        if (len(q) != self.dofs):
-            error(self.node, "Given %d joint angles, expected %d" %
-                  (len(q), self.dofs))
-
-        ### INITIALIZE ###
-        # We will build up three lists.  For each DOF (non-fixed, active
-        # step) collect the type, position (pi), axis (ni) w.r.t. the base.
-        type = []
-        p    = []
-        n    = []
-
-        # Initialize the T matrix to walk up the chain, w.r.t. the base frame!
-        T = Teye()
-
-        ### PHASE 1: WALK UP THE CHAIN ###
-        # We walk the chain, one URDF step at a time, adjusting T as we
-        # go.  Each step could be a fixed or active URDF joint.
+        """Return tip position, rotation, and the linear and angular Jacobian blocks."""
+        if len(q) != self.dofs:
+            raise ValueError(f'Expected {self.dofs} joint positions, received {len(q)}')
+        transform = Teye()
+        joints = []
         for step in self.chain:
-
-            """
-              The T varable is the T matrix of a step w.r.t. world.
-              As the loop iterates over steps, adjust the T matrix to
-              incorporate the step (move up the chain).
-
-              Note the step is of type URDFStep (see above) and contains:
-                step.Tshift     Fixed transform w.r.t. the previous frame
-                step.nlocal     Joint axis in the local (post-shift) frame
-                step.dof        Joint number
-              which also tell us
-                q[step.dof]     Joint position (angle or displacement)
-            """
-
-            # Take action based on the joint type: Move the transform T
-            # up the kinematic chain (remaining w.r.t. the base frame).
+            transform = transform @ step.Tshift
             if step.type is JointType.REVOLUTE:
-                # Revolute is a shift followed by a rotation:
-
-                T = T @ step.Tshift @ T_from_Rp(Rotn(step.nlocal, q[step.dof]), pzero())
-
+                transform = transform @ T_from_Rp(Rotn(step.nlocal, q[step.dof]), pzero())
             elif step.type is JointType.LINEAR:
-                # Linear is a shift followed by a translation:
+                transform = transform @ T_from_Rp(Reye(), step.nlocal * q[step.dof])
+            if step.type is not JointType.FIXED:
+                joints.append((step.type, p_from_T(transform), R_from_T(transform) @ step.nlocal))
 
-                T = T @ step.Tshift @ T_from_Rp(Reye(), (step.nlocal * q[step.dof]))
-
+        tip_position, tip_rotation = p_from_T(transform), R_from_T(transform)
+        Jv = np.zeros((3, self.dofs))
+        Jw = np.zeros((3, self.dofs))
+        for i, (joint_type, origin, axis) in enumerate(joints):
+            if joint_type is JointType.REVOLUTE:
+                Jv[:, i] = cross(axis, tip_position - origin)
+                Jw[:, i] = axis
             else:
-                # Fixed is only a shift.
-
-                T = T @ step.Tshift
-
-
-            # For active joints (our DOFs), store the type, positon (pi),
-            # and axis (ni) info, w.r.t. the base frame.
-            if step.type != JointType.FIXED:
-                type.append(step.type)
-                p.append(p_from_T(T))
-                n.append(R_from_T(T) @ step.nlocal)
-
-        # Collect the tip information.
-        ptip = p_from_T(T)
-        Rtip = R_from_T(T)
-
-        ### PHASE 2: USE ABOVE INFOMATION TO BUILD THE JACOBIAN ###
-        # Collect the Jacobian for each active joint.
-        Jv = np.zeros((3,self.dofs))
-        Jw = np.zeros((3,self.dofs))
-        for i in range(self.dofs):
-
-            """
-              Calculate the Jacobian.
-
-              This loops over the dofs, effectively ignoring the fixed
-              URDF joints.  They do not enter into the Jacobian.
-
-              After having walked up the chain above, we now have:
-              type[i]   Joint type
-              p[i]      Joint position w.r.t. world
-              n[i]      Joint axis w.r.t. world
-            """
-
-            # Fill in the appropriate Jacobian column based on the
-            # type.  The Jacobian (like the data) is w.r.t. the base.
-            if type[i] is JointType.REVOLUTE:
-                # Revolute is a rotation:
-
-                Jv[:,i] = cross(n[i], (ptip - p[i]))
-                Jw[:,i] = n[i]
-
-            elif type[i] is JointType.LINEAR:
-                # Linear is a translation:
-
-                Jv[:,i] = n[i]
-                Jw[:,i] = pzero()
-
-
-        # Return the info
-        return (ptip, Rtip, Jv, Jw)
+                Jv[:, i] = axis
+        return tip_position, tip_rotation, Jv, Jw

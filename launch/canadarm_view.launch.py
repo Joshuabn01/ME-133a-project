@@ -1,24 +1,11 @@
-"""Launch HW6 P4
-
-   ros2 launch me133a_project hw6p4.launch.py
-
-This should start
-  1) RVIZ, ready to view the robot
-  2) The robot_state_publisher to broadcast the robot model
-  3) The canadarm urdf to and gui to move the joints
-
-"""
+"""Inspect the Canadarm model in RViz with manual joint controls."""
 
 import os
-import xacro
 
 from ament_index_python.packages import get_package_share_directory as pkgdir
 
 from launch                            import LaunchDescription
-from launch.actions                    import DeclareLaunchArgument
-from launch.actions                    import OpaqueFunction
 from launch.actions                    import Shutdown
-from launch.substitutions              import LaunchConfiguration
 from launch_ros.actions                import Node
 
 

@@ -3,6 +3,9 @@ __pycache__/
 build/
 install/
 log/
+*.csv
+*_diagnostics.png
+*_joints.png
 *.db3
 *.mcap
 rosbag*/

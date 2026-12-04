@@ -1,6 +1,10 @@
 """Startup overrides for the repeatable Canadarm interception scenarios."""
 
-DEFAULT_DEMO_PAUSE = 1.0  # Seconds to hold at home between independent trials.
+DEFAULT_DEMO_PAUSE = 1.0  # Playback seconds to hold between targets.
+# The lateral pose gives the following folded approach room to clear the rod.
+DEMO_SCENARIOS = ('nominal', 'lateral', 'near', 'far', 'unreachable', 'baseline')
+# Stage the approach before extending toward the unreachable rod.
+UNREACHABLE_REACH_TARGET = (16.85, 3.0, 2.0)
 
 # Each preset inherits the Phase 1 home joints, rod dimensions, world-Y spin,
 # and translation profile. The rod derives its start from its intercept.
