@@ -32,7 +32,7 @@ def read_urdf(node):
         node.destroy_subscription(subscription)
     if xml is None:
         raise TimeoutError('No robot URDF received on /robot_description in 15 seconds')
-    return Robot.from_xml_string(xml)
+    return xml
 
 
 class JointType(enum.Enum):
@@ -66,7 +66,8 @@ class URDFStep:
 
 class KinematicChain:
     def __init__(self, node, baseframe, tipframe, expectedjointnames):
-        joints = read_urdf(node).joints
+        self.urdf_xml = read_urdf(node)
+        joints = Robot.from_xml_string(self.urdf_xml).joints
         self.urdf_limits = {joint.name: joint.limit for joint in joints}
         reversed_chain = []
         frame = tipframe

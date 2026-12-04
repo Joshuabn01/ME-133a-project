@@ -22,10 +22,9 @@ def launch_trajectory(context):
         if value:
             parameters[0][name] = float(value)
     parameters[0]['log_csv'] = LaunchConfiguration('log_csv').perform(context) == 'true'
+    parameters[0]['show_dynamics'] = LaunchConfiguration('show_dynamics').perform(context) == 'true'
     parameters[0]['log_dir'] = LaunchConfiguration('log_dir').perform(context)
     if scenario == 'demo':
-        if params_file:
-            raise ValueError('params_file is for individual scenarios; demo uses the fixed presets')
         parameters[0]['demo_pause'] = float(LaunchConfiguration('demo_pause').perform(context))
     if params_file:
         path = Path(params_file).expanduser().resolve()
@@ -78,6 +77,8 @@ def generate_launch_description():
                               description='Optional ROS YAML file for /trajectory parameters'),
         DeclareLaunchArgument('log_csv', default_value='false', choices=['true', 'false'],
                               description='Write one diagnostic CSV per trial'),
+        DeclareLaunchArgument('show_dynamics', default_value='true', choices=['true', 'false'],
+                              description='Show grounded mass and momentum overlays'),
         DeclareLaunchArgument('log_dir', default_value='log/interception',
                               description='Directory for trial CSV files'),
         DeclareLaunchArgument('conditioning_poor_sigma', default_value='',

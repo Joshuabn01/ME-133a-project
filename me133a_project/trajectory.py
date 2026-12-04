@@ -24,6 +24,7 @@ from utils.TransformHelpers import (
 from utils.TrajectoryUtils import goto
 
 from me133a_project.KinematicChain import KinematicChain
+from me133a_project.dynamics_diagnostics import DynamicsDiagnostics
 from me133a_project.grasp import FINGER_TRAVEL_LIMIT, OPEN_PAD_GAP, capture_transform, grasp_ready
 from me133a_project.inverse_kinematics import integrate_limited, pseudoinverse_velocity
 from me133a_project.rod_motion import RodSimulation, finite_parameter
@@ -124,7 +125,14 @@ class TrajectoryNode(Node):
 
         log_csv = self.declare_parameter('log_csv', False).value
         log_dir = self.declare_parameter('log_dir', 'log/interception').value
-        self.csv_log = TrialCsv(log_dir, self.jointnames) if log_csv else None
+        show_dynamics = self.declare_parameter('show_dynamics', True).value
+        self.dynamics = None
+        if show_dynamics or log_csv:
+            self.dynamics = DynamicsDiagnostics(
+                self, self.chain.urdf_xml, show_dynamics, TIME_SCALE,
+                [*self.jointnames, 'Gripper_Finger'], np.r_[self.qd, self.last_grip],
+            )
+        self.csv_log = TrialCsv(log_dir, self.jointnames, self.dynamics.columns) if log_csv else None
 
         self.pubclock = self.create_publisher(ClockMessage, '/clock', 10)
         self.pubjoint = self.create_publisher(JointState, '/joint_states', 10)
@@ -347,7 +355,8 @@ class TrajectoryNode(Node):
             *self.urdf_speed_limits,
             'continuous' if self.demo_trials else 'independent',
             self.trial_status(), self.rod_distance,
-            np.linalg.norm(tool_p),
+            np.linalg.norm(tool_p), self.csv_log.run_id, self.tick * SIMULATION_STEP,
+            *self.dynamics.csv_values(),
         ]
         path = self.csv_log.write(self.scenario_name, row)
         if path is not None:
@@ -375,6 +384,8 @@ class TrajectoryNode(Node):
             color = conditioning_color(metrics, self.conditioning_poor, self.conditioning_warning)
             text += (f'\nMin sigma {metrics.sigma_min:.3g}   Condition {metrics.condition_number:.3g}'
                      f'\nManipulability {metrics.manipulability:.3g}')
+        if self.dynamics is not None and self.dynamics.pub is not None and self.dynamics.overlays['text']:
+            text += self.dynamics.status_text()
         marker.header = header
         marker.text = text
         marker.color.r, marker.color.g, marker.color.b = color
@@ -452,8 +463,10 @@ class TrajectoryNode(Node):
         self.publish_arm(header, qdot, vd, wd, grip_velocity)
         p, R, Jv, Jw = self.chain.fkin(self.qd)
         twist = np.r_[Jv @ qdot, Jw @ qdot]
+        tool = T_from_Rp(R, p)
         if not self.rod_removed and self.tick % 2 == 0:
-            self.rod.update(self.t, header, T_from_Rp(R, p), twist)
+            self.rod.update(self.t, header, tool, twist)
+        self.observe_dynamics(header, qdot, grip_velocity, tool, twist)
         metrics = jacobian_metrics(Jv, Jw)
         if self.csv_log is not None:
             self.rod_distance = None
@@ -467,6 +480,8 @@ class TrajectoryNode(Node):
         self.transition_tick = None
         if self.csv_log is not None:
             self.csv_log.close()
+        if self.dynamics is not None:
+            self.dynamics.start_trial()
         if not self.demo_trials:
             self.trial_complete = True
             self.demo_summary = f'{self.scenario_name} | unsuccessful\nRecovery complete'
@@ -499,6 +514,20 @@ class TrajectoryNode(Node):
             header=header, child_frame_id='desired',
             transform=Transform_from_Rp(self.Rd, self.pd)))
 
+    def observe_dynamics(self, header, qdot, grip_velocity, tool, twist):
+        """Sample the exact state sent to ROS after the membership change, if any."""
+        if self.dynamics is None:
+            return
+        refresh = self.dynamics.pub is not None and self.tick % 10 == 0
+        attached = not self.rod_removed and self.rod.tool_rod is not None
+        if (self.csv_log is None and not refresh and self.dynamics.scenario_center is not None
+                and attached == self.dynamics.included):
+            return
+        self.dynamics.sample(np.r_[self.qd, self.last_grip], np.r_[qdot, grip_velocity],
+                             self.rod, self.t, tool, twist, self.rod_removed)
+        if refresh:
+            self.dynamics.publish(header)
+
     def update(self):
         # Fixed simulation step with one ROS timestamp for all outputs.
         self.tick += 1
@@ -506,8 +535,12 @@ class TrajectoryNode(Node):
         self.pubclock.publish(ClockMessage(clock=stamp))
         header = Header(stamp=stamp, frame_id='world')
         if self.trial_complete:
-            self.publish_arm(header, np.zeros_like(self.qd), np.zeros(3), np.zeros(3), 0.0)
-            self.show_status(header, self.demo_summary)
+            rates, zero = np.zeros_like(self.qd), np.zeros(3)
+            self.publish_arm(header, rates, zero, zero, 0.0)
+            if self.tick % 10 == 0:
+                p, R, Jv, Jw = self.chain.fkin(self.qd)
+                self.observe_dynamics(header, rates, 0., T_from_Rp(R, p), np.zeros(6))
+                self.show_status(header, self.demo_summary + '\nPseudoinverse', jacobian_metrics(Jv, Jw))
             return
         trial_tick = self.tick - self.trial_start_tick
         self.t = trial_tick * REFERENCE_STEP
@@ -583,6 +616,7 @@ class TrajectoryNode(Node):
             if (trial_tick - 1) * REFERENCE_STEP < end <= self.t:
                 self.get_logger().info(self.result_message('stabilized'))
 
+        self.observe_dynamics(header, qdot, grip_velocity, world_tool, tool_twist)
         if self.csv_log is not None:
             self.record_sample(qdot, vd, wd, tool_p, tool_R, tool_twist, metrics, grip_velocity,
                                raw_qdot, rate_saturated, position_saturated)

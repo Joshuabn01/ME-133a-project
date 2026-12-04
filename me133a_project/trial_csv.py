@@ -4,11 +4,12 @@ import csv
 import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 
 class TrialCsv:
 
-    def __init__(self, directory, joint_names):
+    def __init__(self, directory, joint_names, extra_columns=()):
         self.directory = Path(directory).expanduser().resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         axes = ('x', 'y', 'z')
@@ -29,7 +30,9 @@ class TrialCsv:
             'reference_configuration', 'conditioning_poor_sigma', 'conditioning_warning_sigma',
             *[f'{joint}_urdf_limit_rad_s' for joint in joint_names],
             'trial_mode', 'trial_state', 'rod_distance_m', 'extension_m',
+            'run_id', 'global_time_s', *extra_columns,
         ]
+        self.run_id = uuid4().hex
         self.file = None
 
     def write(self, scenario, row):

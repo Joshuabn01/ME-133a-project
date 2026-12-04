@@ -135,22 +135,24 @@ class RodSimulation:
         return (T_from_Rp(Roty(self.phase_at(elapsed)), center),
                 linear / self.time_scale, np.array([0.0, self.spin_rate / self.time_scale, 0.0]))
 
+    def state(self, elapsed, world_tool, tool_twist):
+        """Return the same free or attached world pose and twist used for publishing."""
+        if self.tool_rod is None:
+            return self.free_state(elapsed)
+        world_rod = world_tool @ self.tool_rod
+        angular = tool_twist[3:]
+        offset = world_rod[:3, 3] - world_tool[:3, 3]
+        return world_rod, tool_twist[:3] + np.cross(angular, offset), angular
+
     def update(self, elapsed, header, world_tool=None, tool_twist=None, finger_travel=None):
         """Publish one sample and report whether the rod attached on this step."""
         captured = False
-        if self.tool_rod is None:
-            world_rod, linear, angular = self.free_state(elapsed)
-            if finger_travel is not None:
-                self.tool_rod = capture_transform(
-                    world_tool, world_rod, self.rod_length, self.rod_diameter, finger_travel
-                )
-                captured = self.tool_rod is not None
-
-        if self.tool_rod is not None:
-            world_rod = world_tool @ self.tool_rod
-            angular = tool_twist[3:]
-            offset = world_rod[:3, 3] - world_tool[:3, 3]
-            linear = tool_twist[:3] + np.cross(angular, offset)
+        if self.tool_rod is None and finger_travel is not None:
+            self.tool_rod = capture_transform(
+                world_tool, self.free_state(elapsed)[0], self.rod_length, self.rod_diameter, finger_travel
+            )
+            captured = self.tool_rod is not None
+        world_rod, linear, angular = self.state(elapsed, world_tool, tool_twist)
 
         pose = Pose_from_T(world_rod)
         quaternion = quat_from_Quaternion(pose.orientation)
