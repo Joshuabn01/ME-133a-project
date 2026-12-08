@@ -1,4 +1,4 @@
-"""URDF tree kinematics and momentum diagnostics in world coordinates."""
+"""URDF tree kinematics, COM-relative tip Jacobian, and rigid-body momenta."""
 
 from dataclasses import dataclass
 from math import cos, sin
@@ -105,6 +105,8 @@ def mass_properties(robot, estimates):
 
 @dataclass(frozen=True)
 class Frame:
+    """Pose and twist in common axes, with one twist column per unit rate during IK."""
+
     position: np.ndarray
     rotation: np.ndarray
     velocity: np.ndarray
@@ -148,10 +150,21 @@ class Body:
 
 
 def cross(a, b):
-    """Cross product of two three-vectors in the recursive update."""
+    """Cross product, also applied columnwise when a contains several joint rates."""
     ax, ay, az = a
     bx, by, bz = b
     return np.array([ay*bz - az*by, az*bx - ax*bz, ax*by - ay*bx])
+
+
+@dataclass(frozen=True)
+class ComKinematics:
+    """Base-frame COM and its Jacobian, followed by the COM-relative tool pose and Jacobian."""
+
+    center: np.ndarray
+    Jcom: np.ndarray
+    tip_from_com: np.ndarray
+    rotation: np.ndarray
+    jacobian: np.ndarray
 
 
 class RobotDynamics:
@@ -159,11 +172,13 @@ class RobotDynamics:
         robot = ElementTree.fromstring(xml)
         self.properties, self.sources = mass_properties(robot, estimates)
         children = {}
+        roots = {link.get('name') for link in robot.findall('link')}
         for item in robot.findall('joint'):
             kind = item.get('type')
             if kind not in ('fixed', 'revolute', 'continuous', 'prismatic'):
                 raise ValueError(f'Unsupported diagnostic joint type {kind}')
             parent, child = (item.find(tag).get('link') for tag in ('parent', 'child'))
+            roots.discard(child)
             position, R = origin(item.find('origin'))
             axis_element = item.find('axis')
             axis = np.array((axis_element.get('xyz') if axis_element is not None else '1 0 0')
@@ -176,27 +191,45 @@ class RobotDynamics:
                 mimic.get('joint'), float(mimic.get('multiplier', '1')), float(mimic.get('offset', '0')))
             joint = Joint(item.get('name'), parent, child, kind, position, R, axis / norm, mapping)
             children.setdefault(parent, []).append(joint)
+        if len(roots) != 1:
+            raise ValueError('URDF must have one root link')
+        self.root = roots.pop()
         self.joints = []
-        pending = ['world']
-        seen = {'world'}
+        pending = [self.root]
+        seen = {self.root}
         for parent in pending:
             for joint in children.get(parent, ()):
                 if joint.child in seen:
-                    raise ValueError(f'{joint.child}: URDF must have a unique path from world')
+                    raise ValueError(f'{joint.child}: URDF must have a unique path from the root')
                 seen.add(joint.child)
                 pending.append(joint.child)
                 self.joints.append(joint)
         if not self.properties.keys() <= seen:
-            raise ValueError('All physical URDF links must be reachable from world')
+            raise ValueError('All physical URDF links must be reachable from the root')
 
-    def sample(self, joints, world=None):
-        """Propagate world-frame link origin poses and twists from measured (q, qdot)."""
-        frames = {'world': world if world is not None else Frame(ZERO, IDENTITY, ZERO, ZERO)}
+    def open_reach_bound(self):
+        """Bound the unloaded COM-to-tip distance with the prismatic fingers at zero travel."""
+        mass = sum(p.mass for p in self.properties.values())
+        # tip - COM is a weighted sum of link positions: +1 for the tip, -m/M
+        # for each body. An edge translates every body in its child subtree.
+        weights = {name: -p.mass/mass for name, p in self.properties.items()}
+        offsets = {name: weights[name] * p.center for name, p in self.properties.items()}
+        weights['tip'] = 1.
+        for joint in reversed(self.joints):
+            weight = weights.get(joint.child, 0.)
+            offsets[joint.parent] = offsets.get(joint.parent, ZERO) + weight * joint.position
+            weights[joint.parent] = weights.get(joint.parent, 0.) + weight
+        # Each local offset can rotate, but its length is constant.
+        return sum(np.linalg.norm(offset) for offset in offsets.values())
+
+    def sample(self, joints, world=None, tool_rod=None, rod=None):
+        """Propagate link poses and twists given the URDF root's world pose and twist."""
+        frames = {self.root: world if world is not None else Frame(ZERO, IDENTITY, ZERO, ZERO)}
         for joint in self.joints:
             parent = frames[joint.parent]
             offset = parent.rotation @ joint.position
             R = parent.rotation @ joint.rotation
-            v_add, w_add = ZERO, ZERO
+            v_add, w_add = 0., 0.
             if joint.kind != 'fixed':
                 if joint.mimic is None:
                     q, qdot = joints[joint.name]
@@ -207,15 +240,36 @@ class RobotDynamics:
                 axis = R @ joint.axis
                 if joint.kind == 'prismatic':
                     offset = offset + axis*q
-                    v_add = axis*qdot
+                    v_add = np.multiply.outer(axis, qdot)
                 else:
                     R = R @ rotation(joint.axis, q)
-                    w_add = axis*qdot
+                    w_add = np.multiply.outer(axis, qdot)
             frames[joint.child] = Frame(parent.position + offset, R,
                                         parent.velocity + cross(parent.angular, offset) + v_add,
                                         parent.angular + w_add)
         bodies = {name: Body.at_frame(props, frames[name]) for name, props in self.properties.items()}
+        if tool_rod is not None:
+            tip = frames['tip']
+            offset = tip.rotation @ tool_rod[:3, 3]
+            frame = Frame(tip.position + offset, tip.rotation @ tool_rod[:3, :3],
+                          tip.velocity + cross(tip.angular, offset), tip.angular)
+            bodies['rod'] = Body.at_frame(rod, frame)
         return frames, bodies
+
+    def com_kinematics(self, positions, tool_rod=None, rod=None):
+        """Return analytic Jacobian columns in the order of the supplied joint positions."""
+        # Twists are linear in the joint rates. Propagate one unit rate per column
+        # in the same forward pass to get every link COM's geometric Jacobian.
+        unit_rates = np.eye(len(positions))
+        joints = {name: (q, rate) for (name, q), rate in zip(positions.items(), unit_rates)}
+        fixed = np.zeros((3, len(positions)))
+        frames, bodies = self.sample(joints, Frame(ZERO, IDENTITY, fixed, fixed), tool_rod, rod)
+        mass = sum(body.mass for body in bodies.values())
+        center = sum(body.mass * body.center for body in bodies.values()) / mass
+        Jcom = sum(body.mass * body.velocity for body in bodies.values()) / mass
+        tip = frames['tip']
+        return ComKinematics(center, Jcom, tip.position - center, tip.rotation,
+                             np.vstack((tip.velocity - Jcom, tip.angular)))
 
 
 def rod_properties(length, diameter, mass):

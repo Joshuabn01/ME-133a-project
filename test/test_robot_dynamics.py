@@ -1,4 +1,4 @@
-"""Analytical and finite-difference checks for the grounded momentum model."""
+"""Analytical and finite-difference checks for COM kinematics and momentum."""
 
 from pathlib import Path
 
@@ -65,7 +65,8 @@ def test_rejects_missing_and_invalid_properties():
         MassProperties(1., ZERO, IDENTITY, IDENTITY + np.diag([1., 1.], 1)).validate('body')
 
 
-def test_actual_urdf_link_velocities():
+@pytest.fixture
+def arm_model():
     estimates = {
         'Base_SSRMS': MassProperties(500., ZERO, IDENTITY, box_inertia(500., [1.5, 2., 1.])),
         'link_ee': MassProperties(20., np.array([.09, 0., 0.]), IDENTITY,
@@ -74,6 +75,11 @@ def test_actual_urdf_link_velocities():
     }
     model = RobotDynamics((ROOT / 'urdf' / 'canadarm2.urdf').read_text(), estimates)
     names = [j.name for j in model.joints if j.kind != 'fixed' and j.mimic is None]
+    return model, names
+
+
+def test_actual_urdf_link_velocities(arm_model):
+    model, names = arm_model
     q = np.array([.35, -.25, -.5, 1., -.25, .3, -.1, .09])
     rates = np.array([.012, .03, -.016, .024, -.01, -.007, .02, .014])
     state = lambda dt: model.sample(dict(zip(names, zip(q + dt*rates, rates))))[1]
@@ -92,6 +98,72 @@ def test_actual_urdf_link_velocities():
     np.testing.assert_allclose(result.linear, result.mass * center_rate, atol=3e-6)
     assert model.properties['B4'].inertia[0, 1] == 49.52
     assert model.properties['B5'].inertia[0, 1] == -39.95
+
+
+@pytest.mark.parametrize('loaded', [False, True])
+def test_com_relative_jacobian_and_world_momentum(arm_model, loaded):
+    model, names = arm_model
+    rod = rod_properties(1.5, .12, 1.)
+    tool_rod = None
+    if loaded:
+        tool_rod = np.eye(4)
+        tool_rod[:3, 3] = [.04, -.02, .06]
+        tool_rod[:3, :3] = rotation(IDENTITY[0], .7)
+    h = 1e-5
+    anchor = np.array([4., 5., 1.])
+    rng = np.random.default_rng(133)
+    for _ in range(5):
+        q = np.r_[rng.uniform(-1.5, 1.5, 7), rng.uniform(.01, .17)]
+        rates = rng.uniform(-.04, .04, len(q))
+        kin = model.com_kinematics(dict(zip(names, q)), tool_rod, rod)
+
+        def fixed_sample(positions):
+            joints = dict(zip(names, zip(positions, np.zeros_like(q))))
+            frames, bodies = model.sample(joints, tool_rod=tool_rod, rod=rod)
+            center = momentum(bodies.values()).center
+            tip = frames['tip']
+            return center, tip.position - center, tip.rotation
+
+        for j, unit in enumerate(np.eye(len(q))):
+            plus = fixed_sample(q + h*unit)
+            minus = fixed_sample(q - h*unit)
+            dc, dp, dR = [(a - b)/(2*h) for a, b in zip(plus, minus)]
+            skew = dR @ kin.rotation.T
+            dw = [skew[2, 1], skew[0, 2], skew[1, 0]]
+            np.testing.assert_allclose(kin.Jcom[:, j], dc, atol=1e-8, rtol=0.)
+            np.testing.assert_allclose(kin.jacobian[:, j], np.r_[dp, dw], atol=1e-8, rtol=0.)
+
+        base = Frame(anchor - kin.center, IDENTITY, -kin.Jcom @ rates, ZERO)
+        frames, links = model.sample(dict(zip(names, zip(q, rates))), base, tool_rod, rod)
+        system = momentum(links.values(), base.position)
+        assert system.mass == pytest.approx(2037.32 + int(loaded))
+        np.testing.assert_allclose(system.center, anchor, atol=1e-13, rtol=0.)
+        np.testing.assert_allclose(system.velocity, ZERO, atol=1e-14)
+        tip = frames['tip']
+        np.testing.assert_allclose(tip.position, anchor + kin.tip_from_com, atol=1e-13)
+        np.testing.assert_allclose(np.r_[tip.velocity, tip.angular], kin.jacobian @ rates, atol=1e-13)
+        about_mount = sum(b.spin + np.cross(b.center - base.position, b.linear)
+                          for b in links.values())
+        np.testing.assert_allclose(system.angular, about_mount, atol=1e-11)
+
+        # Differentiate world poses from the position constraint independently of the twist.
+        def world_bodies(positions):
+            joints = dict(zip(names, zip(positions, np.zeros_like(q))))
+            _, local = model.sample(joints, tool_rod=tool_rod, rod=rod)
+            root = Frame(anchor - momentum(local.values()).center, IDENTITY, ZERO, ZERO)
+            return model.sample(joints, root, tool_rod, rod)[1]
+
+        dt = 1e-4
+        after, before = world_bodies(q + dt*rates), world_bodies(q - dt*rates)
+        H_fd = np.zeros(3)
+        for name, link in links.items():
+            v = (after[name].center - before[name].center) / (2*dt)
+            Rdot = (after[name].frame.rotation - before[name].frame.rotation) / (2*dt)
+            skew = Rdot @ link.frame.rotation.T
+            omega = np.array([skew[2, 1], skew[0, 2], skew[1, 0]])
+            np.testing.assert_allclose(v, link.velocity, atol=1e-9, rtol=0.)
+            H_fd += link.inertia @ omega + np.cross(link.center - anchor, link.mass * v)
+        np.testing.assert_allclose(system.angular, H_fd, atol=1e-5, rtol=0.)
 
 
 def test_urdf_inertial_rotation_and_continuous_joint():

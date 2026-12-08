@@ -5,7 +5,7 @@ from geometry_msgs.msg import Point
 from visualization_msgs.msg import Marker, MarkerArray
 
 from me133a_project.robot_dynamics import (
-    Body, Frame, IDENTITY, MOUNT, MassProperties, RobotDynamics, box_inertia,
+    Frame, IDENTITY, MOUNT, ZERO, MassProperties, RobotDynamics, box_inertia,
     finger_properties, inertia_tensor, momentum, rod_properties,
 )
 from me133a_project.singularity import (
@@ -68,12 +68,11 @@ class DynamicsDiagnostics:
         if min(self.com_size, self.line_width, self.angular_scale, self.text_size) <= 0.:
             raise ValueError('Dynamics marker scales must be positive')
 
-    def publish(self, header, positions, rates, rod, elapsed, tool, twist, metrics):
+    def publish(self, header, positions, rates, base_position, base_velocity, tool_rod, metrics):
         """Compute and draw all three markers from the same published joint state."""
-        frames, bodies = self.model.sample(dict(zip(self.joint_names, zip(positions, rates))))
-        if rod.tool_rod is not None:
-            T, v, w = rod.state(elapsed, tool, twist)
-            bodies['rod'] = Body.at_frame(self.rod_inertia, Frame(T[:3, 3], T[:3, :3], v, w))
+        base = Frame(base_position, IDENTITY, base_velocity, ZERO)
+        joints = dict(zip(self.joint_names, zip(positions, rates)))
+        frames, bodies = self.model.sample(joints, base, tool_rod, self.rod_inertia)
         system = momentum(bodies.values(), frames[MOUNT].position)
 
         def point(value):

@@ -22,6 +22,7 @@ class RodSimulation:
         self.rod_length = 1.50  # m
         self.rod_diameter = 0.12  # m
         self.rod_mass = 1.0  # kg
+        self.tool_rod = None
         self.marker = self.create_rod_marker()
         self.pose_pub = node.create_publisher(PoseStamped, '/rod/pose', 10)
         self.twist_pub = node.create_publisher(TwistStamped, '/rod/twist', 10)
@@ -117,16 +118,25 @@ class RodSimulation:
         offset = world_rod[:3, 3] - world_tool[:3, 3]
         return world_rod, tool_twist[:3] + np.cross(angular, offset), angular
 
-    def update(self, elapsed, header, world_tool, tool_twist, finger_travel=None):
-        """Publish one sample and report whether the rod attached on this step."""
-        captured = False
+    def try_capture(self, elapsed, world_tool, finger_travel):
+        """Latch the measured relative pose on upright pad contact."""
         if self.tool_rod is None and finger_travel is not None:
             free_rod, _, _ = self.free_state(elapsed)
             if red_end_up(free_rod):
                 self.tool_rod = capture_transform(
                     world_tool, free_rod, self.rod_length, self.rod_diameter, finger_travel
                 )
-                captured = self.tool_rod is not None
+                return self.tool_rod is not None
+        return False
+
+    def update(self, elapsed, header, world_tool, tool_twist, finger_travel=None):
+        """Publish one sample and report whether the rod attached on this step."""
+        captured = self.try_capture(elapsed, world_tool, finger_travel)
+        self.publish(elapsed, header, world_tool, tool_twist, captured)
+        return captured
+
+    def publish(self, elapsed, header, world_tool, tool_twist, captured=False):
+        """Publish the pose and twist for the current attachment state."""
         world_rod, linear, angular = self.state(elapsed, world_tool, tool_twist)
 
         pose = Pose_from_T(world_rod)
@@ -148,4 +158,3 @@ class RodSimulation:
         self.marker.header = header
         self.marker.pose = pose
         self.marker_pub.publish(self.marker)
-        return captured

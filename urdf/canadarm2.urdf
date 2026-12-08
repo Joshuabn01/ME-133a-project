@@ -10,13 +10,7 @@ inertia tensor was taken as defined with respect to the link frame.
 
 
 <robot name="Canadarm2">
-  <!-- World frame for RViz and the kinematic chain -->
-  <link name="world"/>
-  <joint name="placement" type="fixed">
-    <parent link="world"/>
-    <child  link="Base_SSRMS"/>
-    <origin xyz="0 0 0" rpy="0 0 0"/>
-  </joint>
+  <!-- The trajectory node publishes the translating world-to-Base_SSRMS transform. -->
 
   <!-- Colors (original four kept for compatibility) -->
   <material name="Grey">

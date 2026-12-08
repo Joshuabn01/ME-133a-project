@@ -24,6 +24,7 @@ from me133a_project.KinematicChain import KinematicChain
 from me133a_project.dynamics_diagnostics import DynamicsDiagnostics, finite_parameter
 from me133a_project.grasp import FINGER_TRAVEL_LIMIT, OPEN_PAD_GAP, capture_transform, grasp_ready
 from me133a_project.inverse_kinematics import blended_inverse, integrate_limited
+from me133a_project.robot_dynamics import IDENTITY, MOUNT
 from me133a_project.rod_motion import RodSimulation
 from me133a_project.scenarios import DEFAULT_DEMO_PAUSE, DEMO_SCENARIOS, UNREACHABLE_REACH_TARGET
 from me133a_project.singularity import jacobian_metrics
@@ -57,7 +58,7 @@ class TrajectoryNode(Node):
         ]
 
         # Set up the kinematic chain object.
-        self.chain = KinematicChain(self, 'world', 'tip', self.jointnames)
+        self.chain = KinematicChain(self, MOUNT, 'tip', self.jointnames)
         velocities = [getattr(self.chain.urdf_limits[name], 'velocity', None)
                       for name in self.jointnames]
         self.urdf_speed_limits = np.array([np.inf if value is None else value for value in velocities])
@@ -87,10 +88,13 @@ class TrajectoryNode(Node):
             raise ValueError('demo_pause must be positive')
 
         self.rod = RodSimulation(self, TIME_SCALE)
-        self.start_trial()
         self.dynamics = DynamicsDiagnostics(
             self, self.chain.urdf_xml, TIME_SCALE, [*self.jointnames, 'Gripper_Finger'], self.rod
         )
+        self.reach_bound = self.dynamics.model.open_reach_bound()
+        initial_base = finite_parameter(self, 'initial_base_position', [0., 0., 0.])
+        self.update_kinematics(base_position=initial_base)
+        self.start_trial()
 
         self.pubclock = self.create_publisher(ClockMessage, '/clock', 10)
         self.pubjoint = self.create_publisher(JointState, '/joint_states', 10)
@@ -102,11 +106,35 @@ class TrajectoryNode(Node):
         self.timer = self.create_timer(REFERENCE_STEP, self.update,
                                        clock=Clock(clock_type=ClockType.STEADY_TIME))
 
+    @property
+    def base_position(self):
+        return self.world_com - self.kin.center
+
+    @property
+    def tool_position(self):
+        return self.world_com + self.kin.tip_from_com
+
+    def update_kinematics(self, base_position=None):
+        """Hold the world COM fixed between events. At a mass change, keep the base in place."""
+        positions = dict(zip(self.dynamics.joint_names, [*self.qd, self.last_grip]))
+        self.kin = self.dynamics.model.com_kinematics(
+            positions, self.rod.tool_rod, self.dynamics.rod_inertia)
+        if base_position is not None:
+            self.world_com = base_position + self.kin.center
+
+    def tool_state(self, qdot, grip_velocity):
+        return (T_from_Rp(self.kin.rotation, self.tool_position),
+                self.kin.jacobian @ np.r_[qdot, grip_velocity])
+
+    def arm_metrics(self):
+        J = self.kin.jacobian[:, :-1]  # The last column belongs to the commanded finger.
+        return jacobian_metrics(J[:3], J[3:])
+
     def start_trial(self):
         """Start the next approach from the current joint configuration."""
         name, position, approach_y = DEMO_SCENARIOS[self.trial_index]
         self.t = 0.0
-        self.trial_start_p, start_R, Jv, Jw = self.chain.fkin(self.qd)
+        self.trial_start_p, start_R = self.tool_position, self.kin.rotation
         self.pd, self.Rd = self.trial_start_p, start_R
         self.start_axis, self.start_angle = axisangle_from_R(Rotx(pi).T @ start_R)
         if self.start_angle > pi:
@@ -116,15 +144,14 @@ class TrajectoryNode(Node):
         self.hold_reason = None
         self.failure_time = None
         self.rod_removed = False
-        self.last_grip = self.grip_open
-        initial = jacobian_metrics(Jv, Jw)
+        initial = self.arm_metrics()
         self.min_sigma = initial.sigma_min
         self.max_condition = initial.condition_number
-        self.max_extension = np.linalg.norm(self.trial_start_p)
+        self.max_extension = np.linalg.norm(self.kin.tip_from_com)
         self.min_rod_distance = np.inf
         self.max_tracking_error = 0.0
         self.rod.reset(position)
-        self.reach_only = np.linalg.norm(self.rod.stop_position) > self.chain.reach_bound
+        self.reach_only = np.linalg.norm(self.rod.stop_position - self.world_com) > self.reach_bound
         self.pgoal = np.array(UNREACHABLE_REACH_TARGET) if self.reach_only else self.rod.stop_position
         self.pregrasp = self.pgoal - np.array([0.0, 0.8 * approach_y, 0.0])
         self.grasp_yaw = approach_y * pi / 2.0
@@ -147,8 +174,7 @@ class TrajectoryNode(Node):
         self.get_logger().info(f'{self.scenario_summary} status=started')
         if self.reach_only:
             self.get_logger().info(
-                f'Unreachable rod beyond {self.chain.reach_bound:.2f} m; '
-                f'approaching via {self.pgoal.tolist()}'
+                f'Rod beyond {self.reach_bound:.2f} m from COM; approaching via {self.pgoal.tolist()}'
             )
 
     def rod_grasp_orientation(self, elapsed):
@@ -218,10 +244,12 @@ class TrajectoryNode(Node):
         Rd, wd = self.rod_grasp_orientation(self.t)
         return pd, vd / TIME_SCALE, Rd, wd / TIME_SCALE, grip
 
-    def command_arm(self, p, R, Jv, Jw, pd, Rd, vd, wd, speed_scale=1.0):
+    def command_arm(self, pd, Rd, vd, wd, grip_velocity, speed_scale=1.0):
         """Apply Explicit Blending and integrate within the URDF bounds."""
-        twist = np.r_[vd + FEEDBACK_GAIN * ep(pd, p), wd + FEEDBACK_GAIN * eR(Rd, R)]
-        raw = blended_inverse(np.vstack((Jv, Jw))) @ twist
+        error = ep(pd - self.world_com, self.kin.tip_from_com)
+        twist = np.r_[vd + FEEDBACK_GAIN * error, wd + FEEDBACK_GAIN * eR(Rd, self.kin.rotation)]
+        J = self.kin.jacobian
+        raw = blended_inverse(J[:, :-1]) @ (twist - J[:, -1] * grip_velocity)
         if not np.all(np.isfinite(raw)):
             raise FloatingPointError('nonfinite joint velocity')
         self.qd, qdot = integrate_limited(
@@ -265,7 +293,7 @@ class TrajectoryNode(Node):
             )
         self.transition_tick = self.tick
         self.transition_grip = self.last_grip
-        self.retreat_start, self.retreat_rotation, _, _ = self.chain.fkin(self.qd)
+        self.retreat_start, self.retreat_rotation = self.tool_position, self.kin.rotation
         self.retreat_duration = RETREAT_DURATION if self.hold_reason else 0.0
         if self.hold_reason:
             away = self.retreat_start - self.rod.stop_position
@@ -276,37 +304,33 @@ class TrajectoryNode(Node):
         """Release the marker and move slightly away from a failed grasp target."""
         elapsed = (self.tick - self.transition_tick) * REFERENCE_STEP
         s, _ = goto(min(elapsed, RELEASE_DURATION), RELEASE_DURATION, 0.0, 1.0)
-        grip_velocity = self.move_finger((1.0 - s) * self.transition_grip)
-        p, R, Jv, Jw = self.chain.fkin(self.qd)
-        pd, Rd, vd, wd = p, R, np.zeros(3), np.zeros(3)
-        qdot = np.zeros_like(self.qd)
-        if elapsed >= RELEASE_DURATION:
-            if not self.rod_removed:
-                self.rod.remove_marker(header)
+        if elapsed >= RELEASE_DURATION and not self.rod_removed:
+            self.rod.remove_marker(header)
+            if self.rod.tool_rod is not None:
                 self.rod.tool_rod = None
-                self.rod_removed = True
-            if self.retreat_duration > 0.0:
-                t = min(elapsed - RELEASE_DURATION, self.retreat_duration)
-                s, sdot = goto(t, self.retreat_duration, 0.0, 1.0)
-                pd = self.retreat_start + s * self.retreat_delta
-                Rd, vd = self.retreat_rotation, sdot * self.retreat_delta / TIME_SCALE
-                try:
-                    qdot = self.command_arm(
-                        p, R, Jv, Jw, pd, Rd, vd, wd
-                    )
-                except (np.linalg.LinAlgError, FloatingPointError) as error:
-                    self.get_logger().warning(f'Retreat stopped at last valid pose ({error})')
-                    self.retreat_duration = 0.0
+                self.update_kinematics(base_position=self.base_position)
+            self.rod_removed = True
+        grip_velocity = self.move_finger((1.0 - s) * self.transition_grip)
+        pd, Rd, vd, wd = self.tool_position, self.kin.rotation, np.zeros(3), np.zeros(3)
+        qdot = np.zeros_like(self.qd)
+        if elapsed >= RELEASE_DURATION and self.retreat_duration > 0.0:
+            t = min(elapsed - RELEASE_DURATION, self.retreat_duration)
+            s, sdot = goto(t, self.retreat_duration, 0.0, 1.0)
+            pd = self.retreat_start + s * self.retreat_delta
+            Rd, vd = self.retreat_rotation, sdot * self.retreat_delta / TIME_SCALE
+            try:
+                qdot = self.command_arm(pd, Rd, vd, wd, grip_velocity)
+            except (np.linalg.LinAlgError, FloatingPointError) as error:
+                self.get_logger().warning(f'Retreat stopped at last valid pose ({error})')
+                self.retreat_duration = 0.0
 
         self.pd, self.Rd = pd, Rd
+        self.update_kinematics()
         self.publish_arm(header, qdot, vd, wd, grip_velocity)
-        p, R, Jv, Jw = self.chain.fkin(self.qd)
-        twist = np.r_[Jv @ qdot, Jw @ qdot]
-        tool = T_from_Rp(R, p)
         if not self.rod_removed and self.tick % 2 == 0:
-            self.rod.update(self.t, header, tool, twist)
+            self.rod.publish(self.t, header, *self.tool_state(qdot, grip_velocity))
         if self.tick % 10 == 0 or elapsed == RELEASE_DURATION:
-            self.publish_dynamics(header, qdot, grip_velocity, tool, twist, jacobian_metrics(Jv, Jw))
+            self.publish_dynamics(header, qdot, grip_velocity, self.arm_metrics())
 
         if elapsed < RELEASE_DURATION + self.retreat_duration + self.demo_pause:
             return
@@ -331,14 +355,17 @@ class TrajectoryNode(Node):
             velocity=qdot.tolist() + [grip_velocity]))
         self.pubpose.publish(PoseStamped(header=header, pose=Pose_from_Rp(self.Rd, self.pd)))
         self.pubtwist.publish(TwistStamped(header=header, twist=Twist_from_vw(vd, wd)))
-        self.tfbroad.sendTransform(TransformStamped(
-            header=header, child_frame_id='desired',
-            transform=Transform_from_Rp(self.Rd, self.pd)))
+        self.tfbroad.sendTransform([
+            TransformStamped(header=header, child_frame_id=MOUNT,
+                             transform=Transform_from_Rp(IDENTITY, self.base_position)),
+            TransformStamped(header=header, child_frame_id='desired',
+                             transform=Transform_from_Rp(self.Rd, self.pd))])
 
-    def publish_dynamics(self, header, qdot, grip_velocity, tool, twist, metrics):
+    def publish_dynamics(self, header, qdot, grip_velocity, metrics):
         """Use the arm, fingers, and attached payload at this exact clock tick."""
-        self.dynamics.publish(header, np.r_[self.qd, self.last_grip], np.r_[qdot, grip_velocity],
-                              self.rod, self.t, tool, twist, metrics)
+        rates = np.r_[qdot, grip_velocity]
+        self.dynamics.publish(header, np.r_[self.qd, self.last_grip], rates, self.base_position,
+                              -self.kin.Jcom @ rates, self.rod.tool_rod, metrics)
 
     def update(self):
         # Fixed simulation step with one ROS timestamp for all outputs.
@@ -350,9 +377,7 @@ class TrajectoryNode(Node):
             rates, zero = np.zeros_like(self.qd), np.zeros(3)
             self.publish_arm(header, rates, zero, zero, 0.0)
             if self.tick % 10 == 0:
-                p, R, Jv, Jw = self.chain.fkin(self.qd)
-                self.publish_dynamics(header, rates, 0., T_from_Rp(R, p), np.zeros(6),
-                                      jacobian_metrics(Jv, Jw))
+                self.publish_dynamics(header, rates, 0., self.arm_metrics())
             return
         trial_tick = self.tick - self.trial_start_tick
         self.t = trial_tick * REFERENCE_STEP
@@ -360,42 +385,38 @@ class TrajectoryNode(Node):
             self.update_transition(header)
             return
 
-        (p, R, Jv, Jw) = self.chain.fkin(self.qd)
         if self.hold_reason is None and self.capture_time is None and self.t > self.T_END:
             reason = ('reach ended with the rod outside the workspace' if self.reach_only
                       else 'grasp contact checks failed before the deadline')
             self.hold_arm('timeout', reason)
 
         qdot = np.zeros_like(self.qd)
+        previous_grip = self.last_grip
+        grip_velocity = 0.0
         if self.hold_reason is None:
             pd, vd, Rd, wd, grip = self.arm_reference()
+            grip_velocity = self.move_finger(grip)
             speed_scale = 1.0
             if self.capture_time is None and self.t >= self.T_END - TIMEOUT_BRAKE:
                 speed_scale, _ = goto(max(self.T_END - self.t, 0.0), TIMEOUT_BRAKE, 0.0, 1.0)
             try:
-                qdot = self.command_arm(
-                    p, R, Jv, Jw, pd, Rd, vd, wd, speed_scale
-                )
+                qdot = self.command_arm(pd, Rd, vd, wd, grip_velocity, speed_scale)
             except (np.linalg.LinAlgError, FloatingPointError) as error:
                 self.hold_arm('numerical_error', str(error))
 
         if self.hold_reason is not None:
-            pd, Rd, vd, wd, grip = p, R, np.zeros(3), np.zeros(3), self.last_grip
+            pd, Rd, vd, wd = self.tool_position, self.kin.rotation, np.zeros(3), np.zeros(3)
+            self.last_grip, grip_velocity = previous_grip, 0.0
 
         self.pd, self.Rd = pd, Rd
-        tool_p, tool_R, tool_Jv, tool_Jw = self.chain.fkin(self.qd)
-        tool_twist = np.r_[tool_Jv @ qdot, tool_Jw @ qdot]
-        metrics = jacobian_metrics(tool_Jv, tool_Jw)
-        self.min_sigma = min(self.min_sigma, metrics.sigma_min)
-        self.max_condition = max(self.max_condition, metrics.condition_number)
-        self.max_extension = max(self.max_extension, np.linalg.norm(tool_p))
-        self.max_tracking_error = max(self.max_tracking_error, np.linalg.norm(pd - tool_p))
-        world_tool = T_from_Rp(tool_R, tool_p)
+        self.update_kinematics()
+        world_tool, tool_twist = self.tool_state(qdot, grip_velocity)
         if self.rod.tool_rod is None:
             world_rod, rod_linear, rod_angular = self.rod.free_state(self.t)
         else:
             world_rod = world_tool @ self.rod.tool_rod
-        self.min_rod_distance = min(self.min_rod_distance, np.linalg.norm(world_rod[:3, 3] - tool_p))
+        distance = np.linalg.norm(world_rod[:3, 3] - self.tool_position)
+        self.min_rod_distance = min(self.min_rod_distance, distance)
 
         closure_complete = False
         if self.hold_reason is None and self.capture_time is None and self.t >= self.T_MOVE:
@@ -408,27 +429,37 @@ class TrajectoryNode(Node):
             elif self.close_started is not None:
                 if not ready:
                     self.hold_arm('alignment_lost', 'grasp readiness lost during closure')
-                    grip = self.last_grip
+                    self.last_grip, grip_velocity = previous_grip, 0.0
+                    self.update_kinematics()
+                    world_tool, tool_twist = self.tool_state(qdot, grip_velocity)
                 else:
                     closure_complete = self.t + 1e-9 >= self.close_started + CLOSING_TIME
 
-        grip_velocity = self.move_finger(grip)
+        captured = (closure_complete and self.last_grip == self.grip_closed
+                    and self.rod.try_capture(self.t, world_tool, self.last_grip))
+        if captured:
+            self.update_kinematics(base_position=self.base_position)
+            world_tool, tool_twist = self.tool_state(qdot, grip_velocity)
+            self.capture_time = self.t
+            self.capture_count += 1
+        metrics = self.arm_metrics()
+        self.min_sigma = min(self.min_sigma, metrics.sigma_min)
+        self.max_condition = max(self.max_condition, metrics.condition_number)
+        self.max_extension = max(self.max_extension, np.linalg.norm(self.kin.tip_from_com))
+        self.max_tracking_error = max(self.max_tracking_error, np.linalg.norm(pd - self.tool_position))
         self.publish_arm(header, qdot, vd, wd, grip_velocity)
         if trial_tick % 2 == 0 or closure_complete:
-            finger = self.last_grip if closure_complete and self.last_grip == self.grip_closed else None
-            if self.rod.update(self.t, header, world_tool, tool_twist, finger):
-                self.capture_time = self.t
-                self.capture_count += 1
-                self.get_logger().info(
-                    f'{self.result_message("captured")} grasp_sigma={metrics.sigma_min:.5f}'
-                )
+            self.rod.publish(self.t, header, world_tool, tool_twist, captured)
+        if captured:
+            self.get_logger().info(
+                f'{self.result_message("captured")} grasp_sigma={metrics.sigma_min:.5f}')
         if self.capture_time is not None and self.hold_reason is None:
             end = self.capture_time + STABILIZATION_TIME
             if (trial_tick - 1) * REFERENCE_STEP < end <= self.t:
                 self.get_logger().info(self.result_message('stabilized'))
 
         if self.tick % 10 == 0 or self.capture_time == self.t:
-            self.publish_dynamics(header, qdot, grip_velocity, world_tool, tool_twist, metrics)
+            self.publish_dynamics(header, qdot, grip_velocity, metrics)
         self.finish_trial_if_ready()
 
 
