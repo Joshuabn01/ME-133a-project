@@ -49,6 +49,10 @@ class MassProperties:
     rotation: np.ndarray
     inertia: np.ndarray
 
+    def with_mass(self, mass):
+        """Keep the local COM and geometry while changing density uniformly."""
+        return MassProperties(mass, self.center, self.rotation, self.inertia * (mass / self.mass))
+
     def validate(self, name):
         if (not np.isfinite(self.mass) or self.mass <= 0.
                 or np.shape(self.center) != (3,) or not np.all(np.isfinite(self.center))
@@ -165,6 +169,7 @@ class ComKinematics:
     tip_from_com: np.ndarray
     rotation: np.ndarray
     jacobian: np.ndarray
+    frames: dict[str, Frame]
 
 
 class RobotDynamics:
@@ -222,7 +227,7 @@ class RobotDynamics:
         # Each local offset can rotate, but its length is constant.
         return sum(np.linalg.norm(offset) for offset in offsets.values())
 
-    def sample(self, joints, world=None, tool_rod=None, rod=None):
+    def link_frames(self, joints, world=None):
         """Propagate link poses and twists given the URDF root's world pose and twist."""
         frames = {self.root: world if world is not None else Frame(ZERO, IDENTITY, ZERO, ZERO)}
         for joint in self.joints:
@@ -247,6 +252,11 @@ class RobotDynamics:
             frames[joint.child] = Frame(parent.position + offset, R,
                                         parent.velocity + cross(parent.angular, offset) + v_add,
                                         parent.angular + w_add)
+        return frames
+
+    def sample(self, joints, world=None, tool_rod=None, rod=None):
+        """Return link frames and the corresponding rigid bodies."""
+        frames = self.link_frames(joints, world)
         bodies = {name: Body.at_frame(props, frames[name]) for name, props in self.properties.items()}
         if tool_rod is not None:
             tip = frames['tip']
@@ -269,7 +279,7 @@ class RobotDynamics:
         Jcom = sum(body.mass * body.velocity for body in bodies.values()) / mass
         tip = frames['tip']
         return ComKinematics(center, Jcom, tip.position - center, tip.rotation,
-                             np.vstack((tip.velocity - Jcom, tip.angular)))
+                             np.vstack((tip.velocity - Jcom, tip.angular)), frames)
 
 
 def rod_properties(length, diameter, mass):

@@ -23,13 +23,13 @@ TOOL_GRASP_OFFSET = np.zeros(3)
 ROD_GRASP_OFFSET = np.zeros(3)
 
 
-def red_end_up(world_rod):
+def red_end_up(world_rod, tolerance=ORIENTATION_TOLERANCE):
     """Check the world +Z component of the red cap's direction (rod-local -Z)."""
-    return -world_rod[2, 2] >= np.cos(ORIENTATION_TOLERANCE)
+    return -world_rod[2, 2] >= np.cos(tolerance) - 1e-12
 
 
 def grasp_ready(world_tool, tool_twist, world_rod, rod_linear, rod_angular,
-                desired_rotation, desired_angular, rate_scale):
+                desired_rotation, rate_scale):
     """Check the synchronized pose and velocity of the actual grasp points."""
     tool_rotation = world_tool[:3, :3]
     tool_offset = tool_rotation @ TOOL_GRASP_OFFSET
@@ -40,7 +40,7 @@ def grasp_ready(world_tool, tool_twist, world_rod, rod_linear, rod_angular,
     return (np.linalg.norm(separation) <= POSITION_TOLERANCE
             and orientation_error_angle(desired_rotation, tool_rotation) <= ORIENTATION_TOLERANCE
             and np.linalg.norm(tool_velocity - rod_velocity) <= LINEAR_SPEED_TOLERANCE * rate_scale
-            and np.linalg.norm(tool_twist[3:] - desired_angular) <= ANGULAR_SPEED_TOLERANCE * rate_scale)
+            and np.linalg.norm(tool_twist[3:] - rod_angular) <= ANGULAR_SPEED_TOLERANCE * rate_scale)
 
 
 def capture_transform(world_tool, world_rod, length, diameter, finger_travel):

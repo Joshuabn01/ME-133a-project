@@ -81,4 +81,4 @@ def test_readiness_requires_all_four_conditions(condition):
     elif condition == 'angular':
         tool_twist[4] += 0.004
     assert bool(grasp_ready(tool, tool_twist, rod, rod_v, rod_w,
-                            desired_rotation, rod_w, 1.0 / 50.0)) == (condition == 'ready')
+                            desired_rotation, 1.0 / 50.0)) == (condition == 'ready')

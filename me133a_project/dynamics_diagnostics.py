@@ -4,21 +4,11 @@ import numpy as np
 from geometry_msgs.msg import Point
 from visualization_msgs.msg import Marker, MarkerArray
 
-from me133a_project.robot_dynamics import (
-    Frame, IDENTITY, MOUNT, ZERO, MassProperties, RobotDynamics, box_inertia,
-    finger_properties, inertia_tensor, momentum, rod_properties,
-)
+from me133a_project.parameters import finite_parameter
+from me133a_project.robot_dynamics import Frame, IDENTITY, MOUNT, ZERO, RobotDynamics, momentum
 from me133a_project.singularity import (
     CONDITIONING_POOR_SIGMA, CONDITIONING_WARNING_SIGMA, conditioning_color,
 )
-
-
-def finite_parameter(node, name, default):
-    """Read a finite scalar or fixed-size vector from a startup parameter."""
-    value = node.declare_parameter(name, default).value
-    if np.shape(value) != np.shape(default) or not np.all(np.isfinite(value)):
-        raise ValueError(f'{name} must contain finite values with shape {np.shape(default)}')
-    return np.asarray(value, dtype=float) if isinstance(default, list) else value
 
 
 def status_text(metrics, system):
@@ -38,23 +28,10 @@ def status_text(metrics, system):
 
 
 class DynamicsDiagnostics:
-    def __init__(self, node, xml, lifetime, joint_names, rod):
-        mass = finite_parameter(node, 'spacecraft_mass', 500.)
-        center = finite_parameter(node, 'spacecraft_com', [0., 0., 0.])
-        xx, yy, zz = box_inertia(mass, [1.5, 2., 1.]).diagonal()
-        inertia = finite_parameter(node, 'spacecraft_inertia', [xx, 0., 0., yy, 0., zz])
-        palm = finite_parameter(node, 'gripper_palm_mass', 20.)
-        finger = finite_parameter(node, 'gripper_finger_mass', 6.)
-        estimates = {
-            MOUNT: MassProperties(mass, center, IDENTITY, inertia_tensor(inertia)),
-            'link_ee': MassProperties(palm, np.array([.09, 0., 0.]), IDENTITY,
-                                      box_inertia(palm, [.10, .62, .24])),
-            'finger_left': finger_properties(finger, -1.),
-            'finger_right': finger_properties(finger, 1.),
-        }
+    def __init__(self, node, xml, lifetime, joint_names, estimates):
         self.model = RobotDynamics(xml, estimates)
         self.joint_names = joint_names
-        self.rod_inertia = rod_properties(rod.rod_length, rod.rod_diameter, rod.rod_mass)
+        self.rod_inertia = None
         self.pub = node.create_publisher(MarkerArray, '/dynamics/markers', 5)
         self.lifetime = lifetime
         self.poor = finite_parameter(node, 'conditioning_poor_sigma', CONDITIONING_POOR_SIGMA)

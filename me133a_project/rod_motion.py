@@ -4,34 +4,40 @@ import numpy as np
 from geometry_msgs.msg import Point, PoseStamped, TwistStamped
 from std_msgs.msg import ColorRGBA
 from utils.TransformHelpers import (
-    Pose_from_T, Quaternion_from_quat, Roty, T_from_Rp, Twist_from_vw, quat_from_Quaternion
+    Pose_from_T, Quaternion_from_quat, R_from_RPY, T_from_Rp, Twist_from_vw,
+    quat_from_Quaternion,
 )
 from visualization_msgs.msg import Marker
 
 from me133a_project.grasp import GRASP_BAND_FRACTION, capture_transform, red_end_up
+from me133a_project.parameters import ROD_DIAMETER, ROD_LENGTH, ROD_MASS
+from me133a_project.robot_dynamics import rotation
 
 
 class RodSimulation:
 
     def __init__(self, node, time_scale):
         self.time_scale = time_scale
-        self.translation_velocity = np.array([-0.2, 0.0, 0.0])
-        self.translation_duration = 5.0
-        self.initial_phase = 0.0
-        self.spin_rate = 1.0  # rad per playback second about world Y
-        self.rod_length = 1.50  # m
-        self.rod_diameter = 0.12  # m
-        self.rod_mass = 1.0  # kg
+        self.rod_length = ROD_LENGTH
+        self.rod_diameter = ROD_DIAMETER
+        self.rod_mass = ROD_MASS[2]
         self.tool_rod = None
         self.marker = self.create_rod_marker()
         self.pose_pub = node.create_publisher(PoseStamped, '/rod/pose', 10)
         self.twist_pub = node.create_publisher(TwistStamped, '/rod/twist', 10)
         self.marker_pub = node.create_publisher(Marker, '/rod/marker', 10)
 
-    def reset(self, stop_position):
-        """Start the next free rod at its original translation offset and spin phase."""
-        self.stop_position = np.array(stop_position)
-        self.initial_position = self.stop_position - self.translation_velocity * self.translation_duration
+    def reset(self, position, rpy, velocity, axis, angular_speed):
+        """Start an independent world trajectory for the next rod."""
+        self.initial_position = position
+        self.epoch_time = 0.
+        self.epoch_position = position
+        self.epoch_rotation = R_from_RPY(*rpy)
+        self.rotation_axis = axis
+        speed = np.linalg.norm(velocity)
+        self.translation_axis = velocity / speed if speed > 0. else np.array([-1., 0., 0.])
+        self.linear_velocity = velocity
+        self.angular_speed = angular_speed
         self.tool_rod = None
         self.last_quaternion = None
 
@@ -41,14 +47,68 @@ class RodSimulation:
             header=header, ns=self.marker.ns, id=self.marker.id, action=Marker.DELETE
         ))
 
-    def phase_at(self, elapsed):
-        """Return the unwrapped angle of the free rod about world Y."""
-        return self.initial_phase + self.spin_rate * elapsed
+    def position_at(self, elapsed):
+        return self.epoch_position + (elapsed - self.epoch_time) * self.time_scale * self.linear_velocity
 
-    def next_red_up(self, earliest):
-        """Predict the next odd-pi crossing of the demo's positive world-Y spin."""
-        turn = math.ceil((self.phase_at(earliest) - math.pi) / math.tau)
-        return (math.pi + turn * math.tau - self.initial_phase) / self.spin_rate
+    def orientation_at(self, elapsed):
+        angle = (elapsed - self.epoch_time) * self.time_scale * self.angular_speed
+        return rotation(self.rotation_axis, angle) @ self.epoch_rotation
+
+    def set_speeds(self, elapsed, linear_speed, angular_speed):
+        """Change velocity from the current pose, including when stopped."""
+        velocity = self.translation_axis * linear_speed
+        if (np.allclose(velocity, self.linear_velocity, rtol=0., atol=1e-14)
+                and angular_speed == self.angular_speed):
+            return False
+        self.epoch_position = self.position_at(elapsed)
+        self.epoch_rotation = self.orientation_at(elapsed)
+        self.epoch_time = elapsed
+        self.linear_velocity = velocity
+        self.angular_speed = angular_speed
+        return True
+
+    def next_red_up(self, earliest, latest, tolerance):
+        """Prefer peak red-end alignment, or enter the upward cone within the window."""
+        red = -self.orientation_at(earliest)[:, 2]
+        threshold = math.cos(tolerance)
+        if self.angular_speed == 0.:
+            return earliest if red[2] >= threshold - 1e-12 else None
+        axis = self.rotation_axis
+        parallel = axis * (axis @ red)
+        a, b = red[2] - parallel[2], np.cross(axis, red)[2]
+        amplitude = math.hypot(a, b)
+        if parallel[2] + amplitude < threshold - 1e-12:
+            return None
+        if amplitude <= 1e-12:
+            return earliest
+        phase = math.atan2(b, a)
+        angle = 0. if abs(phase) < 1e-12 else phase % math.tau
+        spin = self.angular_speed * self.time_scale
+        peak = earliest + angle / spin
+        if peak <= latest:
+            return peak
+        if red[2] >= threshold - 1e-12:
+            return earliest
+        half_width = math.acos(np.clip((threshold - parallel[2]) / amplitude, -1., 1.))
+        entry = earliest + (phase - half_width) % math.tau / spin
+        return entry if entry <= latest else None
+
+    def intercept_window(self, center, radius, earliest, latest):
+        """Return the times for which the linear forecast lies inside the reach sphere."""
+        offset = self.position_at(earliest) - center
+        velocity = self.time_scale * self.linear_velocity
+        a = velocity @ velocity
+        c = offset @ offset - radius**2
+        if a == 0.:
+            return (earliest, latest) if c <= 0. else None
+        b = velocity @ offset
+        disc = b*b - a*c
+        if disc < 0.:
+            return None
+        root = math.sqrt(disc)
+        enter = max(earliest, earliest + (-b - root) / a)
+        leave = min(latest, earliest + (-b + root) / a)
+        return (enter, leave) if enter <= leave else None
 
     def create_rod_marker(self):
         """Build one colored surface in the rod frame, with local Z along its length."""
@@ -101,13 +161,8 @@ class RodSimulation:
 
     def free_state(self, elapsed):
         """Return the free rod transform and world-frame twist at this sample."""
-        translating = elapsed < self.translation_duration
-        center = self.stop_position
-        if translating:
-            center = self.initial_position + self.translation_velocity * elapsed
-        linear = self.translation_velocity if translating else np.zeros(3)
-        return (T_from_Rp(Roty(self.phase_at(elapsed)), center),
-                linear / self.time_scale, np.array([0.0, self.spin_rate / self.time_scale, 0.0]))
+        return (T_from_Rp(self.orientation_at(elapsed), self.position_at(elapsed)),
+                self.linear_velocity, self.angular_speed * self.rotation_axis)
 
     def state(self, elapsed, world_tool, tool_twist):
         """Return the same free or attached world pose and twist used for publishing."""
@@ -118,11 +173,12 @@ class RodSimulation:
         offset = world_rod[:3, 3] - world_tool[:3, 3]
         return world_rod, tool_twist[:3] + np.cross(angular, offset), angular
 
-    def try_capture(self, elapsed, world_tool, finger_travel):
+    def try_capture(self, elapsed, world_tool, finger_travel, red_tolerance=None):
         """Latch the measured relative pose on upright pad contact."""
         if self.tool_rod is None and finger_travel is not None:
             free_rod, _, _ = self.free_state(elapsed)
-            if red_end_up(free_rod):
+            upright = red_end_up(free_rod) if red_tolerance is None else red_end_up(free_rod, red_tolerance)
+            if upright:
                 self.tool_rod = capture_transform(
                     world_tool, free_rod, self.rod_length, self.rod_diameter, finger_travel
                 )
@@ -132,22 +188,16 @@ class RodSimulation:
     def update(self, elapsed, header, world_tool, tool_twist, finger_travel=None):
         """Publish one sample and report whether the rod attached on this step."""
         captured = self.try_capture(elapsed, world_tool, finger_travel)
-        self.publish(elapsed, header, world_tool, tool_twist, captured)
+        self.publish(elapsed, header, world_tool, tool_twist)
         return captured
 
-    def publish(self, elapsed, header, world_tool, tool_twist, captured=False):
+    def publish(self, elapsed, header, world_tool, tool_twist):
         """Publish the pose and twist for the current attachment state."""
         world_rod, linear, angular = self.state(elapsed, world_tool, tool_twist)
 
         pose = Pose_from_T(world_rod)
         quaternion = quat_from_Quaternion(pose.orientation)
-        if self.tool_rod is None or captured:
-            # Keep the original quaternion convention for the free spin.
-            half_angle = self.phase_at(elapsed) / 2.0
-            reference = (0.0, math.sin(half_angle), 0.0, math.cos(half_angle))
-        else:
-            reference = self.last_quaternion
-        if np.dot(quaternion, reference) < 0.0:
+        if self.last_quaternion is not None and np.dot(quaternion, self.last_quaternion) < 0.0:
             quaternion = -quaternion
             pose.orientation = Quaternion_from_quat(quaternion)
         self.last_quaternion = quaternion

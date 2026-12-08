@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from me133a_project.collision import CollisionModel
 from me133a_project.robot_dynamics import (
     Body, Frame, IDENTITY, MassProperties, RobotDynamics, ZERO, box_inertia, finger_properties,
     inertia_tensor, momentum, rod_properties, rotation,
@@ -166,6 +167,43 @@ def test_com_relative_jacobian_and_world_momentum(arm_model, loaded):
         np.testing.assert_allclose(system.angular, H_fd, atol=1e-5, rtol=0.)
 
 
+def test_mass_scaling_changes_recoil_and_payload_inertia(arm_model):
+    model, names = arm_model
+    reference = model.properties['Base_SSRMS']
+    home = dict(zip(names, np.r_[np.radians([0., 0., -30., 60., -30., 0., 0.]), 0.]))
+    moved = dict(home, Shoulder_Yaw=.6, Elbow_Pitch=.5)
+    recoil = []
+    for base_mass, rod_mass in [(100., .1), (2000., 25.)]:
+        base = reference.with_mass(base_mass)
+        model.properties['Base_SSRMS'] = base
+        np.testing.assert_allclose(base.inertia / base.mass, reference.inertia / reference.mass)
+        initial = model.com_kinematics(home)
+        current = model.com_kinematics(moved)
+        recoil.append(np.linalg.norm(initial.center - current.center))
+        rod = rod_properties(1.5, .12, rod_mass)
+        np.testing.assert_allclose(rod.inertia / rod.mass, rod_properties(1.5, .12, 1.).inertia)
+        _, bodies = model.sample({name: (q, 0.) for name, q in moved.items()},
+                                 tool_rod=np.eye(4), rod=rod)
+        loaded = momentum(bodies.values())
+        assert loaded.mass == pytest.approx(base_mass + 1537.32 + rod_mass)
+        expected = ((loaded.mass - rod_mass) * current.center + rod_mass * bodies['rod'].center)
+        np.testing.assert_allclose(loaded.center, expected / loaded.mass)
+        np.testing.assert_allclose(bodies['rod'].inertia,
+                                   current.rotation @ rod.inertia @ current.rotation.T)
+        loaded_kin = model.com_kinematics(moved, np.eye(4), rod)
+        h = 1e-5
+        relative_tip = []
+        for delta in [-h, h]:
+            shifted = dict(moved, Shoulder_Yaw=moved['Shoulder_Yaw'] + delta)
+            frames, payloads = model.sample({name: (q, 0.) for name, q in shifted.items()},
+                                             tool_rod=np.eye(4), rod=rod)
+            relative_tip.append(frames['tip'].position - momentum(payloads.values()).center)
+        derivative = (relative_tip[1] - relative_tip[0]) / (2*h)
+        np.testing.assert_allclose(loaded_kin.jacobian[:3, names.index('Shoulder_Yaw')],
+                                   derivative, atol=1e-8, rtol=0.)
+    assert recoil[1] < recoil[0]
+
+
 def test_urdf_inertial_rotation_and_continuous_joint():
     xml = """<robot><link name="world"/><link name="body"><inertial>
       <origin xyz="1 0 0" rpy="0 0 1.5707963267948966"/><mass value="2"/>
@@ -176,3 +214,61 @@ def test_urdf_inertial_rotation_and_continuous_joint():
     np.testing.assert_allclose(links['body'].velocity, [0., 2., 0.])
     np.testing.assert_allclose(links['body'].inertia, inertia_tensor([3., -.25, 0., 2., 0., 4.]),
                                atol=1e-12)
+
+
+@pytest.mark.parametrize('obstacle_angle', [0., .35])
+def test_clear_endpoints_do_not_certify_a_collision_free_sweep(obstacle_angle):
+    x, y = np.cos(obstacle_angle), np.sin(obstacle_angle)
+    xml = f"""<robot>
+      <link name="platform">
+        <collision><origin xyz="{x} {y} 0"/><geometry><box size=".2 .2 .2"/></geometry></collision>
+        <visual><geometry><box size="5 5 5"/></geometry></visual>
+      </link>
+      <link name="arm">
+        <collision><origin xyz="1 0 0"/><geometry><box size=".2 .2 .2"/></geometry></collision>
+      </link>
+      <joint name="pivot" type="revolute">
+        <parent link="platform"/><child link="arm"/><axis xyz="0 0 1"/>
+      </joint>
+    </robot>"""
+    props = MassProperties(1., ZERO, IDENTITY, IDENTITY)
+    model = RobotDynamics(xml, {'platform': props, 'arm': props})
+    collision = CollisionModel(xml, model, ['pivot'], .012)
+    assert collision.visual_links == []
+    assert len(collision.pairs) == 1  # Two connected parts outside the joint interface.
+
+    def separation(q):
+        poses = collision.poses(model.link_frames({'pivot': (q, 0.)}))
+        return collision.separations(poses, collision.pairs, collision.clearance)[0]
+
+    start = np.array([-np.pi / 2])
+    assert separation(start[0])[0] > 0.
+    assert separation(-start[0])[0] > 0.
+    assert separation(obstacle_angle)[0] < 0.
+    if obstacle_angle:
+        assert separation(0.)[0] > collision.clearance
+    assert not collision.safe_step(start, np.array([np.pi]), separation(start[0]))
+    assert collision.safe_step(start, np.array([np.pi / 4]), separation(start[0]))
+
+
+@pytest.mark.parametrize('q, links', [
+    ([0., np.pi, .5, 0., 0., 0., 0., 0.], {'Base_SSRMS', 'B4'}),
+    ([-2.5, -1.3, 2., .9, -2.9, -2., 2.2, 0.], {'B1', 'B4'}),
+])
+def test_canadarm_detects_base_and_self_collisions(arm_model, q, links):
+    model, names = arm_model
+    xml = (ROOT / 'urdf' / 'canadarm2.urdf').read_text()
+    collision = CollisionModel(xml, model, names, .012)
+    assert set(collision.visual_links) == set(model.properties)
+    joints = dict(zip(names, zip(q, np.zeros_like(q))))
+
+    def separation(root=None):
+        poses = collision.poses(model.link_frames(joints, root))
+        return collision.separations(poses, collision.pairs, collision.clearance)[0]
+
+    gaps = separation()
+    hit = np.argmin(gaps)
+    assert gaps[hit] < -.05
+    assert {collision.shapes[ids[hit]].link for ids in (collision.first, collision.second)} == links
+    translation = Frame(np.array([3., -4., 2.]), IDENTITY, ZERO, ZERO)
+    np.testing.assert_allclose(separation(translation), gaps, atol=1e-12, rtol=0.)

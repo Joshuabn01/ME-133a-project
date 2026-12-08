@@ -46,6 +46,129 @@ def test_only_upright_contact_attaches(trajectory):
         assert rod.update(phase, Header(), tool, np.r_[v, w], trajectory.grip_closed) == expected
 
 
+def test_mass_changes_wait_for_next_trial(trajectory):
+    from rclpy.parameter import Parameter
+    from me133a_project.robot_dynamics import MOUNT
+
+    node = trajectory
+    changes = [Parameter('spacecraft_mass', value=1800.),
+               Parameter('rods.lateral.mass', value=12.)]
+    assert node.set_parameters_atomically(changes).successful
+    node.update()
+    assert node.dynamics.model.properties[MOUNT].mass == 500.
+    assert node.rod.rod_mass == 1.
+    assert not node.set_parameters_atomically([Parameter('spacecraft_mass', value=-5.)]).successful
+    base = node.base_position.copy()
+    node.trial_index = 1
+    node.start_trial()
+    np.testing.assert_allclose(node.base_position, base, atol=1e-12)
+    assert node.dynamics.model.properties[MOUNT].mass == 1800.
+    assert node.dynamics.rod_inertia.mass == 12.
+
+
+def test_speed_changes_preserve_pose_and_replan(trajectory):
+    from rclpy.parameter import Parameter
+    from me133a_project.trajectory import REFERENCE_STEP
+
+    node = trajectory
+    for _ in range(200):
+        node.update()
+    next_time = (node.tick + 1) * REFERENCE_STEP
+    before = node.rod.free_state(next_time)[0]
+    assert node.set_parameters_atomically([
+        Parameter('rod_linear_speed_override', value=.003),
+        Parameter('rod_angular_speed_override', value=.025),
+    ]).successful
+    node.update()
+    pose, linear, angular = node.rod.free_state(next_time)
+    np.testing.assert_allclose(pose, before, atol=1e-12, rtol=0.)
+    np.testing.assert_allclose(linear, [-.003, 0., 0.])
+    np.testing.assert_allclose(angular, [0., .025, 0.])
+    assert node.plan_start == next_time
+    assert red_end_up(node.rod.free_state(node.intercept_time)[0], node.red_tolerance)
+    current_time = node.t
+    node.t = node.T_MOVE
+    _, vd, _, wd, _ = node.arm_reference()
+    node.t = current_time
+    np.testing.assert_allclose(vd, linear, atol=1e-12)
+    np.testing.assert_allclose(wd, angular, atol=1e-12)
+    for _ in range(3500):
+        node.update()
+        if node.capture_time is not None or node.hold_reason is not None:
+            break
+    assert node.capture_time is not None
+    assert red_end_up(node.rod.free_state(node.capture_time)[0], node.red_tolerance)
+
+
+def test_independent_rod_axis_and_prediction(trajectory):
+    rod = trajectory.rod
+    rod.reset(np.array([1., 2., 3.]), [0., 0., 0.], np.array([0., .002, 0.]),
+              np.array([1., 0., 0.]), .01)
+    hit = rod.next_red_up(1., 10., np.deg2rad(5.))
+    assert hit == pytest.approx(2. * np.pi)
+    T, v, w = rod.free_state(hit)
+    np.testing.assert_allclose(T[:3, 3], [1., 2. + .1*hit, 3.])
+    np.testing.assert_allclose(v, [0., .002, 0.])
+    np.testing.assert_allclose(w, [.01, 0., 0.])
+    assert red_end_up(T)
+    rod.reset(np.zeros(3), [0., 0., 0.], np.zeros(3), np.array([0., 0., 1.]), .01)
+    assert rod.next_red_up(1., 10., np.deg2rad(5.)) is None
+
+
+def test_slider_requests_and_restore(trajectory):
+    from rclpy.parameter import Parameter
+    from rclpy.time import Time
+
+    node = trajectory
+    reports = []
+    node.control_pub = SimpleNamespace(publish=reports.append)
+    requests = {
+        'rod_mass_override': 12.,
+        'rod_angular_speed_override': .025,
+        'rod_linear_speed_override': .003,
+        'spacecraft_mass': 1200.,
+    }
+    assert node.set_parameters_atomically(
+        [Parameter(name, value=value) for name, value in requests.items()]).successful
+    node.update()
+    node.publish_control_state(Time().to_msg())
+    values = {p.name: p.value.double_value for p in reports[-1].new_parameters}
+    assert {name: values[name] for name in requests} == requests
+    assert values['rod_linear_speed_override.active'] == .003
+    assert values['rod_angular_speed_override.active'] == .025
+    assert values['rod_mass_override.active'] == 1.
+    assert values['spacecraft_mass.active'] == 500.
+    node.trial_index = 1
+    node.start_trial()
+    node.publish_control_state(Time().to_msg())
+    values = {p.name: p.value.double_value for p in reports[-1].new_parameters}
+    assert values['rod_mass_override.active'] == 12.
+    assert values['spacecraft_mass.active'] == 1200.
+    restore = [Parameter(name, value=500. if name == 'spacecraft_mass' else -1.)
+               for name in requests]
+    assert node.set_parameters_atomically(restore).successful
+    assert node.mass_settings.rod_mass('lateral') == 1.
+    assert node.requested_speeds() == (.001, .02)
+
+
+def test_joint_blocked_attempt_times_out_and_advances(trajectory):
+    """An infeasible angle envelope never changes the joints or stalls the demo."""
+    node = trajectory
+    initial = node.qd.copy()
+    node.chain.position_limits = np.column_stack((initial, initial))
+    node.T_END = .5
+    failed = False
+    for _ in range(800):
+        node.update()
+        np.testing.assert_array_equal(node.qd, initial)
+        if node.hold_reason:
+            assert node.hold_reason == 'timeout' and node.safety_limited
+            failed = True
+        if node.trial_index == 1:
+            break
+    assert failed and node.trial_index == 1 and node.capture_count == 0
+
+
 def test_sequential_demo(trajectory):
     """Verify all six outcomes, rigid attachment, continuous transitions, and retreat."""
     from utils.TransformHelpers import T_from_Rp
@@ -98,21 +221,30 @@ def test_sequential_demo(trajectory):
     node.dynamics.pub = SimpleNamespace(publish=check_display)
     node.tfbroad = SimpleNamespace(sendTransform=check_tf)
     node.pubjoint = SimpleNamespace(publish=record_joints)
+    lower, upper = node.chain.position_limits.T
     for _ in range(15000):
         index = node.trial_index
         before = node.qd.copy()
         old_com, old_base, old_payload = node.world_com.copy(), node.base_position, node.rod.tool_rod
         node.update()
         assert np.all(np.abs(node.qd - before) <= node.urdf_speed_limits * SIMULATION_STEP + 1e-12)
+        assert np.all((node.qd >= lower - 1e-12) & (node.qd <= upper + 1e-12))
+        col = node.collision
+        gaps, _ = col.separations(col.poses(node.kin.frames), col.pairs, col.clearance)
+        assert np.all(gaps >= col.clearance - 1e-10)
         if node.capture_time == node.t:
-            free, _, _ = node.rod.free_state(node.t)
-            assert red_end_up(free)
+            free, rod_v, rod_w = node.rod.free_state(node.t)
+            assert red_end_up(free, node.red_tolerance)
             assert node.last_grip == node.grip_closed
             p, R, _, _ = node.chain.fkin(node.qd)
             world_tool = T_from_Rp(R, node.base_position + p)
             np.testing.assert_allclose(world_tool @ node.rod.tool_rod, free, atol=1e-12, rtol=0.)
             positions = dict(zip(node.dynamics.joint_names, [*node.qd, node.last_grip]))
             unloaded = node.dynamics.model.com_kinematics(positions)
+            twist = unloaded.jacobian @ np.r_[(node.qd - before) / SIMULATION_STEP, 0.]
+            assert np.linalg.norm(rod_v) > 0. and np.linalg.norm(rod_w) > 0.
+            assert np.linalg.norm(twist[:3] - rod_v) <= .0016
+            assert np.linalg.norm(twist[3:] - rod_w) <= .003
             np.testing.assert_allclose(node.base_position, old_com - unloaded.center,
                                        atol=1e-12, rtol=0.)
             expected = (2037.32 * old_com + node.rod.rod_mass * free[:3, 3]) / 2038.32
@@ -127,9 +259,10 @@ def test_sequential_demo(trajectory):
             np.testing.assert_array_equal(node.world_com, old_com)
         if node.hold_reason and node.t == node.failure_time:
             assert node.hold_reason == 'timeout'
-            assert np.linalg.norm(node.rod.stop_position - node.world_com) > node.reach_bound
+            rod_position = node.rod.position_at(node.t)
+            assert np.linalg.norm(rod_position - node.world_com) > node.reach_bound
             assert node.max_extension > np.linalg.norm(node.pgoal - node.world_com)
-            assert node.min_rod_distance < np.linalg.norm(node.rod.stop_position - node.trial_start_p)
+            assert node.min_rod_distance < np.linalg.norm(node.rod.initial_position - node.trial_start_p)
             missed.append(targets[index])
         if node.trial_index != index:
             np.testing.assert_array_equal(node.qd, published_q)

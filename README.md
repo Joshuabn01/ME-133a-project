@@ -7,6 +7,15 @@ retreats about 0.60 m, and continues to the baseline catch.
 
 ## Build and launch on Ubuntu 24.04 with ROS 2 Jazzy
 
+The dockable RViz plugin builds alongside the Python simulation using
+`ament_cmake`. Install the build dependencies in the VM once.
+
+```bash
+sudo apt update
+sudo apt install qtbase5-dev ros-jazzy-ament-cmake-python ros-jazzy-ament-cmake-pytest \
+  ros-jazzy-pluginlib ros-jazzy-rclcpp ros-jazzy-rcl-interfaces ros-jazzy-rviz-common
+```
+
 The commands assume the VirtualBox share `VM` is mounted at `/media/sf_VM`,
 the workspace is `~/robotws`, and the course `utils` package is in that
 workspace. Use a fresh Bash terminal. The destination below is a dedicated
@@ -39,18 +48,21 @@ sync_package &&
   rm -rf -- "$ws/build/me133a_project" "$ws/install/me133a_project" &&
   colcon build --symlink-install --packages-up-to me133a_project &&
   source install/setup.bash
-colcon test --packages-select me133a_project
-colcon test-result --verbose
+python3 -m pytest -q "$dst/test/test_demo.py" "$dst/test/test_grasp.py" \
+  "$dst/test/test_inverse_kinematics.py" "$dst/test/test_robot_dynamics.py" \
+  "$dst/test/test_singularity.py"
 ros2 launch me133a_project canadarm.launch.py
 ```
 
 The terminal reports each capture or failed attempt and the final count.
 RViz continues displaying the final state until you press Ctrl+C.
 
-## Interception and display
+## Moving rods and interception
 
-The six rods enter the scene one at a time. Their intercept positions are in
-world metres.
+The six rods enter the scene one at a time and translate and rotate
+simultaneously. Positions below are in world metres. The unreachable row
+gives its starting point. The other rows give forecast targets at 785.4 s
+of simulated time.
 
 | Scenario | X | Y | Z | Purpose |
 | --- | ---: | ---: | ---: | --- |
@@ -59,27 +71,150 @@ world metres.
 | Near | 2.0 | 1.55 | 0.7 | Fold the arm for a close catch |
 | Far | 14.0 | 3.0 | 2.0 | Extend forward |
 | Unreachable | 19.0 | 3.0 | 2.0 | Attempt an extension and retreat after timing out |
-| Baseline | 11.0 | 2.0 | 3.0 | Catch after the retreat |
+| Baseline | 9.0 | 4.0 | 3.5 | Catch after the retreat |
 
-The rod translates for 5 playback seconds and spins at 1 rad/s about world Y.
-The red cap lies on rod-local −Z. With the existing initial phase, red points
-up at odd multiples of π. The controller predicts the first such crossing
-that leaves time for the approach and two-second gripper closure. Its final
-approach brings the URDF tip (the midpoint between the pads) to the rod's
-central grasp band. The desired tip +X points along the approach direction
-and tip Y spans the gap between the fingers. The controller tracks this
-rod-relative orientation through closure using Explicit Blending on the
-COM-relative geometric Jacobian. With `gamma = 1.0`, the gain is `s` below
-the threshold and `1 / s` at or above it.
+From a world pose $(p_0,R_0)$ at time $t_0$, the forecast is
+$p(t)=p_0+(t-t_0)v$ and $R(t)=\operatorname{Rot}(a,\omega(t-t_0))R_0$,
+with world velocity $v$, unit world axis $a$, and angular speed $\omega$.
+A speed edit takes the pose at the edit as the next $(p_0,R_0,t_0)$ and
+replans from the current arm configuration.
+
+Within the planning horizon, the controller solves the quadratic
+$\|p(t)-C\|^2\le r_{\max}^2$ to bound the times available for capture. The
+world Z component of the red-end direction $u=-R\hat z$ has the form
+$c+A\cos\theta+B\sin\theta$. Rodrigues' formula gives
+$c=[a(a\cdot u_0)]_z$, $A=(u_0-a(a\cdot u_0))_z$, and $B=(a\times u_0)_z$.
+The peak occurs at $\theta=\operatorname{atan2}(B,A)$ modulo a turn.
+The predictor prefers an alignment peak within the reach window and
+can use the edge of the upward cone if the peak is outside the window.
+The reach bound is a necessary condition. Tracking and pad contact determine
+whether the attempt succeeds.
+
+The final approach closes the gap from the moving pregrasp pose to the rod's
+central band. The controller feeds forward the rod's linear velocity and
+world angular velocity $\omega a$ during closure. It uses the COM-relative
+Jacobian with Explicit Blending at `gamma = 1.0`. The gain is `s` below the
+threshold and `1 / s` at or above it.
 
 Capture requires both pad contacts, a closed gripper, at most 10 mm grasp-point
 separation, 5° orientation error, 0.0016 m/s relative linear speed, and
-0.003 rad/s angular tracking error in simulated time. The free rod's red end
-must also be within 5° of world +Z at attachment. The measured tip-to-rod
+0.003 rad/s relative angular speed in simulated time. The free rod's red end
+must also lie inside the configured world-up cone at attachment. The measured tip-to-rod
 transform then carries the rod through stabilization and release. During the
-two-second stabilization the angular rate decays cubically, leaving wrist
+two-second stabilization the linear and angular rates decay cubically, leaving wrist
 travel for the following folded approach. The reference timeline is stretched
 by 50 to respect the URDF's 0.0698132 rad/s arm limit. All ROS stamps and velocities use simulated time.
+
+## Joint limits and collision clearance
+
+The controller reads each arm joint's angle and speed limits from the URDF.
+For an angle $q$ with stops $l,u$ and speed limit $v_{\max}$, the allowed rate
+is between $\max(-v_{\max},(l-q)/T)$ and
+$\min(v_{\max},(u-q)/T)$, with $T=4\Delta t$ (2 simulated seconds).
+This reduces outward speed as the joint approaches a stop. It also keeps
+the integrated step inside the angle range. A smooth joint-centering
+preference acts in the task nullspace within 1.3 rad of a stop. A small
+preference for elbow bend also acts in that nullspace during capture
+approaches. The COM-relative task still uses Explicit Blending at
+`gamma = 1.0`.
+
+Collision checking uses URDF collision tags when available. The supplied
+robot has no such tags, so its existing box and cylinder visuals supply
+the geometry at their declared link-local poses. The checked pairs
+include spacecraft-to-arm and arm-to-arm geometry, including the gripper
+fingers. The exclusions cover rigidly joined parts, permanently mating
+surfaces at coaxial joint bearings, and the fingers' own palm rail
+contacts. Remaining shapes on adjacent links are checked as well.
+
+For a unit axis $n$ pointing between shapes, subtracting their projected
+half widths from the projected center separation gives a certified lower
+bound on distance whenever the result is positive. The checker first
+uses axis-aligned bounds, then tries face and edge axes using exact box and
+finite-cylinder projections. This can conservatively reject a close pass.
+Near a surface the controller limits closing speed using the gap's
+linearized rate. It prefers changes in the true task nullspace so the arm
+can continue tracking while adjusting its configuration.
+
+Before applying a step, the checker bounds each pair's relative motion
+using its reach from the moving joints. If a gap at the middle of a step
+exceeds the requested clearance plus that pair's maximum travel from the
+middle, the whole interval is safe. Uncertain intervals are bisected.
+The controller reduces the step or holds if it cannot certify the path.
+Pair distances are evaluated in the spacecraft frame because its world
+translation is common to both shapes.
+
+A reach from a tight fold can sweep the upper boom through the mount
+while turning the gripper. When an extending approach would take a direct
+path deep inside the workspace, its first segment bends toward the
+current elbow side and starts the grasp turn later in that segment.
+The final approach and moving rod forecast still determine the grasp.
+A blocked attempt can time out and run the existing retreat and
+transition from the last safe configuration.
+
+`collision_clearance` is a startup ROS parameter in metres. It defaults
+to **0.012 m** and must be nonnegative and compatible with the initial
+pose. For example, set `collision_clearance: 0.015` under
+`/trajectory.ros__parameters` in the optional `params_file`. The controller
+also uses an internal 8 mm braking buffer. Rod contact is evaluated by
+the grasp checks.
+
+## RViz controls and settings
+
+The **Simulation Controls** dock loads with the demo. Drag and release a
+slider or use the arrow keys. A queued value shows **pending** alongside the
+currently applied value. **Restore defaults** clears the rod overrides and
+restores the spacecraft mass from launch.
+
+| Slider | Default | Range | Applies |
+| --- | ---: | ---: | --- |
+| Rod mass | 1 kg per rod | 0.1–25 kg | At the next rod |
+| Rod angular velocity | 0.0200 rad/s | 0–0.0400 rad/s | To a free rod at the next update |
+| Rod translational velocity | 0.0010 m/s | 0–0.0080 m/s | To a free rod at the next update |
+| Spacecraft base mass | 500 kg | 100–2000 kg | Between rods or after the demo parks |
+
+Rod sliders set overrides that carry into subsequent trials. Angular edits
+preserve the configured world rotation axis. Translation edits preserve the
+configured velocity direction, with world −X used if the configured vector
+is zero. An attached rod follows the gripper. Speed edits made during that
+interval apply on the next free rod. The panel uses
+`/trajectory/set_parameters_atomically` and displays the simulation's
+reported values from `/trajectory/control_state`.
+
+Use `params_file:=/absolute/path/settings.yaml` to select startup settings.
+Defaults and bounds are in `me133a_project/parameters.py`, with target points
+and approach sides in `me133a_project/scenarios.py`. Under
+`/trajectory.ros__parameters`, each `rods.<name>` accepts the following
+fields.
+
+| Field | Default and units |
+| --- | --- |
+| `mass` | 1.0 kg |
+| `initial_position` | The table point plus 0.7854 m along +X for reachable rods. The unreachable rod starts at the table point. |
+| `initial_rpy` | `[0.0, 0.0, 0.0]` in radians, fixed-axis roll, pitch, yaw |
+| `linear_velocity` | `[-0.001, 0.0, 0.0]` m/s in world axes. The unreachable rod uses +X. |
+| `rotation_axis` | `[0.0, 1.0, 0.0]` in world axes, normalized on input |
+| `angular_speed` | 0.0200 rad/s |
+
+`red_up_tolerance_deg` defaults to 5.0° and accepts values in (0°, 90°].
+For example, launch with this file to give the lateral rod a different
+mass and direction.
+
+```yaml
+/trajectory:
+  ros__parameters:
+    spacecraft_mass: 650.0
+    red_up_tolerance_deg: 5.0
+    rods:
+      lateral:
+        mass: 3.0
+        initial_position: [8.8, 8.0, 2.0]
+        initial_rpy: [0.0, 0.0, 0.0]
+        linear_velocity: [-0.001, -0.0002, 0.0]
+        rotation_axis: [0.0, 1.0, 0.0]
+        angular_speed: 0.020
+```
+
+## Diagnostics
 
 The RViz text shows the minimum singular value, condition number, and
 manipulability of the COM-relative arm Jacobian with its linear rows divided by 7.11 m, then system mass,
@@ -129,17 +264,17 @@ bound, write $r_e-c$ as a sum of link-local offsets rotated into base axes.
 A joint displacement has
 coefficient 1 in $r_e$ if it is on the tip path and coefficient equal to its
 downstream mass fraction in $c$. Group the offsets in each link frame and sum
-their lengths by the triangle inequality. The unreachable rod is about
-13.22 m from the COM, and the arm approaches it via the extension waypoint
-`(15, 3, 1) m`.
+their lengths by the triangle inequality. The unreachable rod starts about
+13.22 m from the default COM and moves farther away. The arm extends along
+the forecast direction and retreats when its attempt times out.
 
 On capture and release, the node preserves $b$ and forms the new anchor
 $C_{\rm new}=b+c_{\rm new}(q)$ at the same joint pose. The base, tool and
 surviving bodies stay in place. Adding a rod at $p_r$ changes the **physical
 centroid of the selected bodies** by $m_r(p_r-C)/(M+m_r)$. The yellow marker
 shows this membership change. The model assumes zero total linear momentum
-in each interval. The free rod has finished translating before contact.
-Attachment uses the measured pose, and release removes the
+in each interval, including after attaching a translating rod. Attachment
+uses the measured pose, and release removes the
 rod as in the original demo. Capture impulses, release recoil, base rotation
 and rotational momentum exchange are outside this translational model.
 
@@ -196,10 +331,19 @@ mass **2038.32 kg**.
 
 The rod's local Z axis runs along its length, with
 `Ixx = Iyy = m(3r² + L²)/12` and `Izz = mr²/2`.
+At unchanged geometry, inertia scales as $I(m)=(m/m_{\rm ref})I_{\rm ref}$.
+For identical unloaded arm motion the spacecraft's COM offset about its
+own mount is constant, so only the arm contributes to $c(q_0)-c(q)$.
+Increasing base mass increases the denominator of that difference and
+reduces the counter-translation. The attached rod contributes its scaled
+inertia and its actual mass and COM to all the kinematics and diagnostics.
+Queued base mass changes apply after release with the arm stopped. The
+simulation uses the same re-anchoring as at capture to preserve the pose.
 
 The optional `params_file` launch argument accepts a ROS parameter file for
 `/trajectory`. It can override the spacecraft mass, COM, inertia, palm and
 finger mass estimates, or the sizes and scale of the displayed markers.
-`spacecraft_inertia` takes six values in the order given in the table.
+`spacecraft_inertia` takes six values at the 500 kg reference mass in the
+order given in the table.
 `initial_base_position` sets the startup world position of the mount in metres.
 `demo_pause` sets the playback pause between targets.
