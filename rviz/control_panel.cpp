@@ -18,6 +18,7 @@
 #include <rcl_interfaces/msg/parameter_event.hpp>
 #include <rcl_interfaces/srv/set_parameters_atomically.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_srvs/srv/trigger.hpp>
 #include <rviz_common/display_context.hpp>
 #include <rviz_common/panel.hpp>
 #include <rviz_common/ros_integration/ros_node_abstraction_iface.hpp>
@@ -60,6 +61,14 @@ public:
     restore_ = new QPushButton(tr("Restore defaults"), this);
     restore_->setEnabled(false);
     layout->addWidget(restore_);
+    restart_ = new QPushButton(tr("Restart demo"), this);
+    restart_->setEnabled(false);
+    layout->addWidget(restart_);
+    connect(restart_, &QPushButton::clicked, this, [this]() {
+      restart_pending_ = true;
+      setEnabled(false);
+      sendEdits();
+    });
     feedback_ = new QLabel(this);
     feedback_->setWordWrap(true);
     layout->addWidget(feedback_);
@@ -81,6 +90,7 @@ public:
     }
     const auto node = abstraction->get_raw_node();
     client_ = node->create_client<SetParameters>("/trajectory/set_parameters_atomically");
+    restart_client_ = node->create_client<Restart>("/trajectory/restart");
     const QPointer<ControlPanel> panel(this);
     state_ = node->create_subscription<ControlState>(
       "/trajectory/control_state", rclcpp::QoS(1).transient_local(),
@@ -98,6 +108,7 @@ public:
 private:
   using SetParameters = rcl_interfaces::srv::SetParametersAtomically;
   using ControlState = rcl_interfaces::msg::ParameterEvent;
+  using Restart = std_srvs::srv::Trigger;
 
   struct Row
   {
@@ -130,9 +141,10 @@ private:
     const bool complete = values.at("demo_complete").bool_value;
     scenario_->setText(complete ? tr("Demo complete") : tr("Scenario  %1").arg(scenario));
     restore_->setEnabled(true);
+    restart_->setEnabled(true);
     for (auto & row : rows_) {
       const std::string key(row.key);
-      row.slider->setEnabled(!complete || key == "spacecraft_mass");
+      row.slider->setEnabled(true);
       if (sending_ || row.edit || row.slider->isSliderDown()) {
         continue;
       }
@@ -166,6 +178,27 @@ private:
       }
     }
     if (request->parameters.empty()) {
+      if (restart_pending_) {
+        restart_pending_ = false;
+        if (!restart_client_->service_is_ready()) {
+          feedback_->setText(tr("Restart service unavailable"));
+          setEnabled(true);
+          return;
+        }
+        const QPointer<ControlPanel> panel(this);
+        restart_client_->async_send_request(std::make_shared<Restart::Request>(),
+          [panel](rclcpp::Client<Restart>::SharedFuture future) {
+            const auto message = QString::fromStdString(future.get()->message);
+            if (panel) {
+              QMetaObject::invokeMethod(panel.data(), [panel, message]() {
+                if (panel) {
+                  panel->feedback_->setText(message);
+                  panel->setEnabled(true);
+                }
+              }, Qt::QueuedConnection);
+            }
+          });
+      }
       return;
     }
     sending_ = true;
@@ -177,6 +210,10 @@ private:
         QMetaObject::invokeMethod(panel.data(), [panel, result]() {
           if (panel) {
             panel->sending_ = false;
+            if (!result.successful && panel->restart_pending_) {
+              panel->restart_pending_ = false;
+              panel->setEnabled(true);
+            }
             panel->feedback_->setText(result.successful ?
               QString() : QString::fromStdString(result.reason));
             panel->send_timer_->start(120);
@@ -196,6 +233,9 @@ private:
   QLabel * scenario_;
   QLabel * feedback_;
   QPushButton * restore_;
+  QPushButton * restart_;
+  bool restart_pending_ = false;
+  rclcpp::Client<Restart>::SharedPtr restart_client_;
   rclcpp::Client<SetParameters>::SharedPtr client_;
   rclcpp::Subscription<ControlState>::SharedPtr state_;
   double base_default_ = 0.;

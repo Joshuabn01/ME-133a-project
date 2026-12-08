@@ -43,13 +43,12 @@ def grasp_ready(world_tool, tool_twist, world_rod, rod_linear, rod_angular,
             and np.linalg.norm(tool_twist[3:] - rod_angular) <= ANGULAR_SPEED_TOLERANCE * rate_scale)
 
 
-def capture_transform(world_tool, world_rod, length, diameter, finger_travel):
-    """Return the measured tool-to-rod transform if both pads meet the grasp band."""
+def pad_gaps(tool_rod, length, diameter, finger_travel):
+    """Signed distances from the two pad faces to a band within their height and depth."""
     if not (length > 0.0 and 0.0 < diameter <= OPEN_PAD_GAP
             and 0.0 <= finger_travel <= FINGER_TRAVEL_LIMIT):
         return None
 
-    tool_rod = np.linalg.solve(world_tool, world_rod)
     center, axis = tool_rod[:3, 3], tool_rod[:3, 2]
     radius = diameter / 2.0
     # A 5-degree tilt uses most of the 10 mm depth margin for the default rod.
@@ -75,7 +74,11 @@ def capture_transform(world_tool, world_rod, length, diameter, finger_travel):
         return None
 
     half_gap = OPEN_PAD_GAP / 2.0 - finger_travel
-    if (abs(lower[1] + half_gap) > CONTACT_TOLERANCE or
-            abs(upper[1] - half_gap) > CONTACT_TOLERANCE):
-        return None
-    return tool_rod
+    return np.array([half_gap + lower[1], half_gap - upper[1]])
+
+
+def capture_transform(world_tool, world_rod, length, diameter, finger_travel):
+    """Return the measured tool-to-rod transform if both pads meet the grasp band."""
+    tool_rod = np.linalg.solve(world_tool, world_rod)
+    gaps = pad_gaps(tool_rod, length, diameter, finger_travel)
+    return tool_rod if gaps is not None and np.all(np.abs(gaps) <= CONTACT_TOLERANCE) else None

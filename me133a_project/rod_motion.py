@@ -95,6 +95,8 @@ class RodSimulation:
 
     def intercept_window(self, center, radius, earliest, latest):
         """Return the times for which the linear forecast lies inside the reach sphere."""
+        if earliest > latest:
+            return None
         offset = self.position_at(earliest) - center
         velocity = self.time_scale * self.linear_velocity
         a = velocity @ velocity

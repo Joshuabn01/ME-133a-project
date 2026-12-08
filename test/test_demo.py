@@ -33,6 +33,33 @@ def trajectory(monkeypatch):
         rclpy.shutdown()
 
 
+def test_restart_replays_with_requested_settings(trajectory):
+    """Restart a parked demo with new slider values while advancing the ROS clock."""
+    from rclpy.parameter import Parameter
+    from std_srvs.srv import Trigger
+
+    node = trajectory
+    node.tick = 100
+    node.trial_complete = True
+    node.capture_count = 5
+    node.trial_index = 5
+    node.qd[0] += .2
+    settings = {'spacecraft_mass': 650., 'rod_mass_override': 3.,
+                'rod_linear_speed_override': .002, 'rod_angular_speed_override': .015}
+    assert node.set_parameters_atomically([
+        Parameter(name, value=value) for name, value in settings.items()]).successful
+    assert node.restart_demo(Trigger.Request(), Trigger.Response()).success
+    assert node.scenario_name == 'nominal' and node.capture_count == 0
+    assert not node.trial_complete and node.rod.tool_rod is None
+    np.testing.assert_array_equal(node.qd, node.home_q)
+    np.testing.assert_allclose(node.base_position, node.initial_base, atol=1e-12)
+    assert node.dynamics.model.properties['Base_SSRMS'].mass == 650.
+    assert node.rod.rod_mass == 3. and node.rod.angular_speed == .015
+    assert np.isclose(np.linalg.norm(node.rod.linear_velocity), .002)
+    node.update()
+    assert node.tick == 101 and node.t == 0.
+
+
 def test_only_upright_contact_attaches(trajectory):
     """Offer perfect pad contact at both vertical orientations of the same spin."""
     from std_msgs.msg import Header
@@ -100,6 +127,49 @@ def test_speed_changes_preserve_pose_and_replan(trajectory):
     assert red_end_up(node.rod.free_state(node.capture_time)[0], node.red_tolerance)
 
 
+@pytest.mark.parametrize('oblique', [False, True], ids=['nominal', 'oblique'])
+def test_fast_moving_capture(trajectory, oblique):
+    """Catch the fast free rod through real pad contact, within the original reach window."""
+    from rclpy.parameter import Parameter
+    from utils.TransformHelpers import T_from_Rp
+    from me133a_project.grasp import capture_transform, grasp_ready
+    from me133a_project.trajectory import REFERENCE_STEP, SIMULATION_STEP, TIME_SCALE
+
+    node = trajectory
+    if oblique:
+        position = node.rod_defaults['nominal'][0]
+        node.rod_defaults['nominal'] = (position, [.2, .28, .1], np.array([-.0064, .0048, 0.]),
+                                        np.array([.6, .8, 0.]), .03)
+    assert node.set_parameters_atomically([
+        Parameter('rod_linear_speed_override', value=.008),
+        Parameter('rod_angular_speed_override', value=.03),
+    ]).successful
+    node.reset_demo()
+    deadline = node.T_END
+    initial, velocity, angular = node.rod.free_state(0.)
+    for _ in range(int(np.ceil(deadline / REFERENCE_STEP)) + 1):
+        before = np.r_[node.qd, node.last_grip]
+        node.update()
+        rates = (np.r_[node.qd, node.last_grip] - before) / SIMULATION_STEP
+        assert np.all(abs(rates) <= np.r_[node.urdf_speed_limits, node.finger_speed_limit] + 1e-12)
+        assert node.T_END <= deadline + 1e-9
+        free, v, w = node.rod.free_state(node.t)
+        np.testing.assert_allclose(free[:3, 3], initial[:3, 3] + velocity * node.t * TIME_SCALE)
+        np.testing.assert_array_equal(v, velocity)
+        np.testing.assert_array_equal(w, angular)
+        if node.rod.tool_rod is not None or node.hold_reason:
+            break
+    assert node.capture_time == node.t and node.last_grip == node.grip_closed
+    assert node.t - node.close_started >= node.closing_time - 1e-9
+    assert red_end_up(free, node.red_tolerance)
+    tool = T_from_Rp(node.kin.rotation, node.tool_position)
+    joints = dict(zip(node.dynamics.joint_names, [*node.qd, node.last_grip]))
+    twist = node.dynamics.model.com_kinematics(joints).jacobian @ rates
+    assert grasp_ready(tool, twist, free, v, w, free[:3, :3] @ node.rod_to_tool, 1. / TIME_SCALE)
+    contact = capture_transform(tool, free, node.rod.rod_length, node.rod.rod_diameter, node.last_grip)
+    np.testing.assert_allclose(node.rod.tool_rod, contact, atol=1e-12)
+
+
 def test_independent_rod_axis_and_prediction(trajectory):
     rod = trajectory.rod
     rod.reset(np.array([1., 2., 3.]), [0., 0., 0.], np.array([0., .002, 0.]),
@@ -113,6 +183,71 @@ def test_independent_rod_axis_and_prediction(trajectory):
     assert red_end_up(T)
     rod.reset(np.zeros(3), [0., 0., 0.], np.zeros(3), np.array([0., 0., 1.]), .01)
     assert rod.next_red_up(1., 10., np.deg2rad(5.)) is None
+
+
+def test_partial_closure_uses_actual_pad_opening(trajectory):
+    """A 3 mm lateral offset fits between open pads and fails the final contact check."""
+    from me133a_project.grasp import capture_transform
+
+    node = trajectory
+    node.t = node.intercept_time - node.closing_time
+    rod, v, w = node.rod.free_state(node.t)
+    tool = rod.copy()
+    tool[:3, :3] = rod[:3, :3] @ node.rod_to_tool
+    tool[:3, 3] += .003 * tool[:3, 1]
+    assert capture_transform(tool, rod, node.rod.rod_length, node.rod.rod_diameter,
+                             node.grip_closed) is None
+    node.last_grip = .012
+    started = node.close_started = node.t - .02
+    assert not node.update_grasp(tool, np.r_[v, w], rod, v, w)
+    assert node.close_started == started and node.rod.tool_rod is None
+
+    assert not node.update_grasp(tool, np.r_[v + [.01, 0., 0.], w], rod, v, w)
+    assert node.close_started is None and node.arm_reference()[-1] == node.grip_open
+    node.last_grip = node.grip_open
+    assert not node.update_grasp(tool, np.r_[v, w], rod, v, w)
+    assert node.close_started == node.t and node.hold_reason is None
+
+
+def test_rotating_pregrasp_twist(trajectory):
+    """The offset approaching the band has both a closing and a rotating velocity."""
+    from me133a_project.trajectory import TIME_SCALE
+
+    node = trajectory
+    p, rpy, v, _, w = node.rod_defaults['nominal']
+    node.rod_defaults['nominal'] = p, rpy, v, np.array([1., 0., 0.]), w
+    node.start_trial()
+    middle = node.T_MOVE - .5 * node.final_approach_time
+    h = 1e-5
+    node.t = middle - h
+    before = node.arm_reference()[0]
+    node.t = middle + h
+    after = node.arm_reference()[0]
+    node.t = middle
+    p, v, rotation, angular, _ = node.arm_reference()
+    offset = p - node.rod.position_at(middle)
+    np.testing.assert_allclose(offset, -.4 * rotation[:, 0], atol=1e-12)
+    assert np.linalg.norm(np.cross(angular, offset)) > 1e-4
+    np.testing.assert_allclose(v, (after - before) / (2. * h * TIME_SCALE), atol=1e-9)
+
+
+def test_folded_approach_offset(trajectory):
+    """A chord passing on the opposite side of the COM still reaches the elbow-side radius."""
+    node = trajectory
+    along = np.array([1., 0., 0.])
+    elbow = node.kin.frames['B5'].position - node.kin.center
+    side = elbow - (elbow @ along) * along
+    side /= np.linalg.norm(side)
+    start = -3. * along - side
+    chord = 8. * along
+    node.approach_start_p = node.world_com + start
+    node.reach_only = True
+    node.pgoal = node.approach_start_p + chord
+    node.grasp_offset = np.zeros(3)
+    fraction = 3. / 8.
+    middle = start + fraction * chord + 4. * fraction * (1. - fraction) * node.elbow_approach_offset()
+    radius = min(.35 * node.reach_bound, .97 * np.linalg.norm(start))
+    np.testing.assert_allclose(middle, radius * side, atol=1e-12)
 
 
 def test_slider_requests_and_restore(trajectory):

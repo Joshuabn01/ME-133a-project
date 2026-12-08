@@ -87,22 +87,47 @@ $c=[a(a\cdot u_0)]_z$, $A=(u_0-a(a\cdot u_0))_z$, and $B=(a\times u_0)_z$.
 The peak occurs at $\theta=\operatorname{atan2}(B,A)$ modulo a turn.
 The predictor prefers an alignment peak within the reach window and
 can use the edge of the upward cone if the peak is outside the window.
-The reach bound is a necessary condition. Tracking and pad contact determine
-whether the attempt succeeds.
+For faster rods, the approach planner considers an earlier pass when the band
+would travel across the 0.43 m open gripper during the nominal approach. It
+normally budgets 100 simulated seconds to match the rod's motion before the
+chosen upright time. If the rod exits sooner, the planner also checks earlier
+passes with enough time for the finger stroke. After a missed pass, the arm
+can approach the band from the other
+side on a later pass. Retries share the original workspace exit time and
+35-playback-second planning horizon.
 
 The final approach closes the gap from the moving pregrasp pose to the rod's
-central band. The controller feeds forward the rod's linear velocity and
-world angular velocity $\omega a$ during closure. It uses the COM-relative
-Jacobian with Explicit Blending at `gamma = 1.0`. The gain is `s` below the
+central band. A rotating approach offset $r$ contributes $\omega\times r$
+to the desired tip velocity. At the band center the offset is zero. During
+closure the arm follows the free rod's world linear and angular velocity.
+Pose feedback uses the last reference and measured pose at the same instant.
+The controller evaluates the twist produced by the previous achieved joint
+rates at the current COM-relative Jacobian, then applies Explicit Blending
+to the remaining twist error. The gain at `gamma = 1.0` is `s` below the
 threshold and `1 / s` at or above it.
+
+Writing $B$ for the blended inverse and $N$ for the arm task's nullspace
+projector, the requested arm rate before limits is
+$q'_p+B(v_d+Ke-J_a q'_p-J_f q'_f)+N(q'_{posture}-q'_p)$.
+Here $q'_p$ is the last achieved arm rate, $q'_f$ is the commanded finger
+rate, and $J_a,J_f$ are the arm and finger columns of the COM-relative
+Jacobian. The nullspace term retains the existing elbow and joint-limit preferences.
+
+The fingers begin closing when the band fits inside the opening, pose and
+relative speed meet the grasp tolerances, and the rod is forecast to be red-up
+at the end of the stroke. The 155 mm cubic stroke takes 5 simulated seconds
+(ten steps) under the 0.05 m/s finger limit. A loss of alignment reopens the
+fingers while the controller continues tracking. For zero-spin trials, set
+the rod's initial pitch to π to start red-up. The default zero RPY points red down.
 
 Capture requires both pad contacts, a closed gripper, at most 10 mm grasp-point
 separation, 5° orientation error, 0.0016 m/s relative linear speed, and
 0.003 rad/s relative angular speed in simulated time. The free rod's red end
 must also lie inside the configured world-up cone at attachment. The measured tip-to-rod
 transform then carries the rod through stabilization and release. During the
-two-second stabilization the linear and angular rates decay cubically, leaving wrist
-travel for the following folded approach. The reference timeline is stretched
+two playback seconds of stabilization (100 simulated seconds), the linear and
+angular rates decay cubically, leaving wrist travel for the following folded
+approach. The reference timeline is stretched
 by 50 to respect the URDF's 0.0698132 rad/s arm limit. All ROS stamps and velocities use simulated time.
 
 ## Joint limits and collision clearance
@@ -147,6 +172,9 @@ A reach from a tight fold can sweep the upper boom through the mount
 while turning the gripper. When an extending approach would take a direct
 path deep inside the workspace, its first segment bends toward the
 current elbow side and starts the grasp turn later in that segment.
+At the closest point $d$ on the straight segment, measured from the COM,
+the bend height $h$ solves $\|d+h e\|=r$, where $e$ points toward the elbow
+perpendicular to the segment and $r$ is the planned radius.
 The final approach and moving rod forecast still determine the grasp.
 A blocked attempt can time out and run the existing retreat and
 transition from the last safe configuration.
@@ -164,6 +192,11 @@ The **Simulation Controls** dock loads with the demo. Drag and release a
 slider or use the arrow keys. A queued value shows **pending** alongside the
 currently applied value. **Restore defaults** clears the rod overrides and
 restores the spacecraft mass from launch.
+
+Press **Restart demo** during a run or after it finishes to return the arm and
+spacecraft to their starting pose and replay all six scenarios. All four sliders
+remain available after completion. The panel submits pending edits before
+restarting, so the first rod uses the selected masses and speeds.
 
 | Slider | Default | Range | Applies |
 | --- | ---: | ---: | --- |
