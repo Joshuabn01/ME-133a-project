@@ -82,7 +82,6 @@ Visualization Manager:
       Enabled: true
       Name: System dynamics
       Namespaces:
-        angular_momentum: true
         measurements: true
         system_com: true
       Topic:

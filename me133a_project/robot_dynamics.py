@@ -1,4 +1,4 @@
-"""URDF tree kinematics, COM-relative tip Jacobian, and rigid-body momenta."""
+"""URDF tree kinematics, COM-relative tip Jacobian, and system COM motion."""
 
 from dataclasses import dataclass
 from math import cos, sin
@@ -143,12 +143,6 @@ class Body:
     def mass(self):
         return self.properties.mass
 
-    @property
-    def spin(self):
-        R = self.frame.rotation @ self.properties.rotation
-        inertia = R @ self.properties.inertia @ R.T
-        return inertia @ self.frame.angular
-
 
 def cross(a, b):
     """Cross product, also applied columnwise when a contains several joint rates."""
@@ -292,18 +286,14 @@ class Momentum:
     mass: float
     center: np.ndarray
     velocity: np.ndarray
-    angular: np.ndarray
 
 
 def momentum(bodies):
-    """Compute COM velocity and total angular momentum about the system COM."""
+    """Compute system mass, COM position, and COM velocity from linear momentum."""
     masses = np.array([body.mass for body in bodies])
     positions = np.array([body.center for body in bodies])
     linear_by_link = np.array([body.mass * body.velocity for body in bodies])
     mass = masses.sum()
     center = masses @ positions / mass
     linear = linear_by_link.sum(axis=0)
-    spin = np.array([body.spin for body in bodies])
-    orbital = np.cross(positions - center, linear_by_link)
-    angular = (spin + orbital).sum(axis=0)
-    return Momentum(mass, center, linear / mass, angular)
+    return Momentum(mass, center, linear / mass)

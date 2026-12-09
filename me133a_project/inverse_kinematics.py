@@ -5,7 +5,7 @@ import numpy as np
 
 def blended_inverse(J):
     """Return the Explicit Blending inverse and the task nullspace projector."""
-    gamma = 1.0
+    gamma = 0.8
     U, s, Vt = np.linalg.svd(J)
     gains = np.empty_like(s)
     for i, sigma in enumerate(s):

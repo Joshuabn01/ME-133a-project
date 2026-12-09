@@ -2,8 +2,8 @@
 
 The Canadarm2 intercepts translating and rotating rods while its spacecraft
 translates to keep the system center of mass fixed between mass changes.
-The spacecraft attitude stays fixed. RViz shows the robot, rod, center of
-mass, angular momentum vector, and Jacobian conditioning and system measurements.
+The spacecraft attitude stays fixed. RViz shows the robot, rod, system center
+of mass, and measurements of Jacobian conditioning and center-of-mass motion.
 
 ## Build and launch
 
