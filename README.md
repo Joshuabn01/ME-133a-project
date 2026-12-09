@@ -72,9 +72,10 @@ set startup values under `/trajectory.ros__parameters`. Each `rods.<scenario>`
 supports `mass`, `initial_position`, `initial_rpy`, `linear_velocity`,
 `rotation_axis`, and `angular_speed`. Position, velocity, and rotation axis
 use world coordinates. Angles are in radians except `red_up_tolerance_deg`.
-`spacecraft_mass`, `demo_pause`, `collision_clearance`, and the conditioning
-thresholds can also be set in the YAML file. See `parameters.py` and
-`scenarios.py` for the rod defaults.
+`spacecraft_mass`, `demo_pause`, `collision_clearance`,
+`collision_activation_distance`, `collision_repulsion_gain`, and the
+conditioning thresholds can also be set in the YAML file. See `parameters.py`
+and `scenarios.py` for the defaults.
 
 ## Source files
 
@@ -83,6 +84,10 @@ thresholds can also be set in the YAML file. See `parameters.py` and
 - `KinematicChain.py` reads the URDF and arm limits. `robot_dynamics.py` computes
   link kinematics and the COM-relative Jacobian.
 - `inverse_kinematics.py` applies Explicit Blending and rate limits.
-  `collision.py` checks clearance along each commanded step.
+  `collision.py` derives arm and gripper spheres from the URDF and keeps the
+  spacecraft in its own box coordinates. Virtual repulsion feeds the IK null
+  space using the closest contact per physical link pair. Each attempted step
+  checks all relevant pairs at ten configurations, including both endpoints.
+  Clearance between samples can vary.
 - `singularity.py` and `dynamics_diagnostics.py` compute and display the RViz measurements.
 - `rviz/control_panel.cpp` connects the RViz sliders and restart button to ROS.

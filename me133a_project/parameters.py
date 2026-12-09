@@ -17,6 +17,13 @@ ROD_ANGULAR_SPEED = (0., .04, .02)
 ROD_LENGTH = 1.50
 ROD_DIAMETER = .12
 
+COLLISION_CLEARANCE = .012  # m
+COLLISION_ACTIVATION_DISTANCE = .050  # m
+COLLISION_REPULSION_GAIN = 8.0
+COLLISION_SAMPLES = 10  # Includes the initial and final configurations.
+COLLISION_RATE_REDUCTION = .5
+COLLISION_ATTEMPTS = 8
+
 
 def finite_parameter(node, name, default, adjustable=False):
     """Read a finite scalar or fixed-size vector at startup."""

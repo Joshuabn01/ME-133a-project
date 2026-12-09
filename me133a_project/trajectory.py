@@ -26,8 +26,10 @@ from me133a_project.dynamics_diagnostics import DynamicsDiagnostics
 from me133a_project.grasp import (
     CONTACT_TOLERANCE, FINGER_TRAVEL_LIMIT, OPEN_PAD_GAP, grasp_ready, pad_gaps, red_end_up,
 )
-from me133a_project.inverse_kinematics import blended_inverse, constrained_rates, joint_velocity_bounds
+from me133a_project.inverse_kinematics import blended_inverse, joint_velocity_bounds
 from me133a_project.parameters import (
+    COLLISION_ACTIVATION_DISTANCE, COLLISION_ATTEMPTS, COLLISION_CLEARANCE,
+    COLLISION_RATE_REDUCTION, COLLISION_REPULSION_GAIN, COLLISION_SAMPLES,
     ROD_ANGULAR_SPEED, ROD_LINEAR_SPEED, MassSettings, finite_parameter, in_range, rod_settings,
 )
 from me133a_project.robot_dynamics import IDENTITY, MOUNT, rod_properties
@@ -53,7 +55,7 @@ TIME_SCALE = 50
 REFERENCE_STEP = 0.01
 SIMULATION_STEP = TIME_SCALE * REFERENCE_STEP
 FEEDBACK_GAIN = 20.0 / TIME_SCALE
-BRAKING_HORIZON = 4.0 * SIMULATION_STEP
+JOINT_LIMIT_HORIZON = 4.0 * SIMULATION_STEP
 JOINT_CENTERING_RANGE = 1.3  # rad from either angle limit
 
 
@@ -115,18 +117,18 @@ class TrajectoryNode(Node):
             self, self.chain.urdf_xml, TIME_SCALE, [*arm_joints, 'Gripper_Finger'],
             self.mass_settings.estimates,
         )
-        clearance = finite_parameter(self, 'collision_clearance', .012)
-        if clearance < 0.:
-            raise ValueError('collision_clearance must be nonnegative')
+        clearance = finite_parameter(self, 'collision_clearance', COLLISION_CLEARANCE)
+        activation = finite_parameter(self, 'collision_activation_distance', COLLISION_ACTIVATION_DISTANCE)
+        self.repulsion_gain = finite_parameter(self, 'collision_repulsion_gain', COLLISION_REPULSION_GAIN)
+        if clearance < 0. or activation <= clearance or self.repulsion_gain < 0.:
+            raise ValueError('Collision distances require 0 <= clearance < activation and a nonnegative gain')
         self.collision = CollisionModel(self.chain.urdf_xml, self.dynamics.model,
-                                        self.dynamics.joint_names, clearance)
+                                        self.dynamics.joint_names, clearance, activation, COLLISION_SAMPLES)
         self.reach_bound = self.dynamics.model.open_reach_bound()
         self.initial_base = finite_parameter(self, 'initial_base_position', [0., 0., 0.])
         self.tick = -1
         self.reset_demo()
-        home = self.collision.poses(self.kin.frames)
-        gaps, _ = self.collision.separations(home, self.collision.pairs, clearance)
-        if np.any(gaps < clearance):
+        if self.collision.minimum_clearance(self.kin.frames) < clearance:
             raise ValueError('Home configuration lacks collision clearance')
         self.add_on_set_parameters_callback(self.validate_parameters)
 
@@ -401,7 +403,7 @@ class TrajectoryNode(Node):
         return pd, vd / TIME_SCALE, Rd, wd / TIME_SCALE, grip
 
     def command_arm(self, vd, wd, grip, speed_scale=1.0):
-        """Apply Explicit Blending with a joint-limit and elbow preference in its nullspace."""
+        """Apply Explicit Blending with posture and collision repulsion in the task null space."""
         # The measured pose is at the previous tick. Feedforward advances it to this
         # tick. Using the new target for feedback too adds a one-step tracking lead.
         position_error = ep(self.pd - self.world_com, self.kin.tip_from_com)
@@ -426,12 +428,13 @@ class TrajectoryNode(Node):
         elbow = (self.qd[3] + pi) % tau - pi
         if not self.reach_only:
             posture[3] += .012 * np.tanh(elbow / .04) * max(1. - abs(elbow) / .3, 0.)**2
-        raw += nullspace @ (posture - previous)
+        repulsion = self.collision.repulsion(self.kin.frames)
+        raw += nullspace @ (posture - previous + self.repulsion_gain * repulsion)
         scale = max(1., np.max(np.abs(raw) / self.urdf_speed_limits))
         lower, upper = joint_velocity_bounds(self.qd, self.urdf_speed_limits,
-                                             self.chain.position_limits, BRAKING_HORIZON)
-        rates = np.r_[speed_scale * raw / scale, grip_rate]
-        return self.apply_motion(rates, lower * speed_scale, upper * speed_scale, nullspace)
+                                             self.chain.position_limits, JOINT_LIMIT_HORIZON)
+        arm_rates = speed_scale * np.clip(raw / scale, lower, upper)
+        return self.apply_motion(np.r_[arm_rates, grip_rate])
 
     def finger_rate(self, target):
         """Propose the URDF-bounded finger rate without changing the state."""
@@ -465,28 +468,21 @@ class TrajectoryNode(Node):
             self.close_started = None
         return False
 
-    def apply_motion(self, preferred, arm_lower, arm_upper, nullspace):
-        """Certify the joint and finger motion before committing either position."""
-        if not np.any(preferred):
-            return np.zeros_like(self.qd), 0.
-        col = self.collision
-        poses = col.poses(self.kin.frames)
-        gaps, normals = col.separations(poses, col.pairs, col.influence)
-        rows, minimum = col.rate_constraints(self.kin.frames, poses, gaps, normals, BRAKING_HORIZON)
-        grip_rate = preferred[-1]
-        lower, upper = np.r_[arm_lower, min(0., grip_rate)], np.r_[arm_upper, max(0., grip_rate)]
-        rates = constrained_rates(preferred, lower, upper, nullspace, rows, minimum)
+    def apply_motion(self, rates):
+        """Accept a sampled step or reduce all rates together and retry."""
         if not np.all(np.isfinite(rates)):
-            raise FloatingPointError('nonfinite constrained joint velocity')
+            raise FloatingPointError('nonfinite joint velocity')
+        if not np.any(rates):
+            return np.zeros_like(self.qd), 0.
         current = np.r_[self.qd, self.last_grip]
-        for _ in range(8):
-            change = SIMULATION_STEP * rates
-            if col.safe_step(current, change, gaps):
+        change = SIMULATION_STEP * rates
+        for _ in range(COLLISION_ATTEMPTS):
+            if self.collision.safe_step(current, change):
                 proposed = current + change
                 self.qd, self.last_grip = proposed[:-1], proposed[-1]
                 actual = (proposed - current) / SIMULATION_STEP
                 return actual[:-1], actual[-1]
-            rates *= .5
+            change *= COLLISION_RATE_REDUCTION
         return np.zeros_like(self.qd), 0.
 
     def hold_arm(self, reason):
@@ -539,8 +535,7 @@ class TrajectoryNode(Node):
                 self.get_logger().warning(f'{self.scenario_name}: retreat stopped at last valid pose')
                 self.retreat_duration = 0.0
         else:
-            qdot, grip_velocity = self.apply_motion(
-                np.r_[qdot, self.finger_rate(grip)], qdot, qdot, np.zeros((len(qdot), len(qdot))))
+            qdot, grip_velocity = self.apply_motion(np.r_[qdot, self.finger_rate(grip)])
 
         self.pd, self.Rd = pd, Rd
         self.previous_arm_rate = qdot
