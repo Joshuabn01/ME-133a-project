@@ -80,14 +80,13 @@ def finger_properties(mass, side):
 
 def mass_properties(robot, estimates):
     """Prefer URDF inertials and require explicit estimates for missing physical links."""
-    properties, sources = {}, {}
+    properties = {}
     for link in robot.findall('link'):
         name = link.get('name')
         if name in FRAME_ONLY:
             continue
         inertial = link.find('inertial')
-        absent = inertial is None
-        if not absent:
+        if inertial is not None:
             try:
                 mass = float(inertial.find('mass').get('value'))
                 inertia = inertial.find('inertia')
@@ -95,16 +94,14 @@ def mass_properties(robot, estimates):
                                          for term in ('xx', 'xy', 'xz', 'yy', 'yz', 'zz')])
             except (AttributeError, TypeError, ValueError) as error:
                 raise ValueError(f'{name}: incomplete URDF inertial declaration') from error
-            absent = mass == 0. and not np.any(tensor)
-        if absent:
-            if name not in estimates:
-                raise ValueError(f'{name}: missing physical inertial properties')
-            properties[name], sources[name] = estimates[name].validate(name), 'estimate'
-            continue
-        center, R = origin(inertial.find('origin'))
-        properties[name] = MassProperties(mass, center, R, tensor).validate(name)
-        sources[name] = 'URDF'
-    return properties, sources
+            if mass != 0. or np.any(tensor):
+                center, R = origin(inertial.find('origin'))
+                properties[name] = MassProperties(mass, center, R, tensor).validate(name)
+                continue
+        if name not in estimates:
+            raise ValueError(f'{name}: missing physical inertial properties')
+        properties[name] = estimates[name].validate(name)
+    return properties
 
 
 @dataclass(frozen=True)
@@ -175,7 +172,7 @@ class ComKinematics:
 class RobotDynamics:
     def __init__(self, xml, estimates):
         robot = ElementTree.fromstring(xml)
-        self.properties, self.sources = mass_properties(robot, estimates)
+        self.properties = mass_properties(robot, estimates)
         children = {}
         roots = {link.get('name') for link in robot.findall('link')}
         for item in robot.findall('joint'):
@@ -278,8 +275,9 @@ class RobotDynamics:
         center = sum(body.mass * body.center for body in bodies.values()) / mass
         Jcom = sum(body.mass * body.velocity for body in bodies.values()) / mass
         tip = frames['tip']
-        return ComKinematics(center, Jcom, tip.position - center, tip.rotation,
-                             np.vstack((tip.velocity - Jcom, tip.angular)), frames)
+        # Subtract base recoil from the linear rows. The base attitude is fixed.
+        tip_jacobian = np.vstack((tip.velocity - Jcom, tip.angular))
+        return ComKinematics(center, Jcom, tip.position - center, tip.rotation, tip_jacobian, frames)
 
 
 def rod_properties(length, diameter, mass):

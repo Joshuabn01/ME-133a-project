@@ -17,10 +17,6 @@ POSITION_TOLERANCE = 0.010  # m, the nominal radial margin at the pad front/back
 ORIENTATION_TOLERANCE = np.deg2rad(5.0)
 LINEAR_SPEED_TOLERANCE = 0.08  # m per second of the original trajectory.
 ANGULAR_SPEED_TOLERANCE = 0.15  # rad per second of the original trajectory.
-# The open pad midpoint is the URDF tip origin. The grasp band is centered
-# on the origin of the uniform rod model. Both offsets are in local frames.
-TOOL_GRASP_OFFSET = np.zeros(3)
-ROD_GRASP_OFFSET = np.zeros(3)
 
 
 def red_end_up(world_rod, tolerance=ORIENTATION_TOLERANCE):
@@ -31,15 +27,11 @@ def red_end_up(world_rod, tolerance=ORIENTATION_TOLERANCE):
 def grasp_ready(world_tool, tool_twist, world_rod, rod_linear, rod_angular,
                 desired_rotation, rate_scale):
     """Check the synchronized pose and velocity of the actual grasp points."""
-    tool_rotation = world_tool[:3, :3]
-    tool_offset = tool_rotation @ TOOL_GRASP_OFFSET
-    rod_offset = world_rod[:3, :3] @ ROD_GRASP_OFFSET
-    separation = world_tool[:3, 3] + tool_offset - world_rod[:3, 3] - rod_offset
-    tool_velocity = tool_twist[:3] + np.cross(tool_twist[3:], tool_offset)
-    rod_velocity = rod_linear + np.cross(rod_angular, rod_offset)
+    # The tip origin is the pad midpoint, and the rod origin is the band center.
+    separation = world_tool[:3, 3] - world_rod[:3, 3]
     return (np.linalg.norm(separation) <= POSITION_TOLERANCE
-            and orientation_error_angle(desired_rotation, tool_rotation) <= ORIENTATION_TOLERANCE
-            and np.linalg.norm(tool_velocity - rod_velocity) <= LINEAR_SPEED_TOLERANCE * rate_scale
+            and orientation_error_angle(desired_rotation, world_tool[:3, :3]) <= ORIENTATION_TOLERANCE
+            and np.linalg.norm(tool_twist[:3] - rod_linear) <= LINEAR_SPEED_TOLERANCE * rate_scale
             and np.linalg.norm(tool_twist[3:] - rod_angular) <= ANGULAR_SPEED_TOLERANCE * rate_scale)
 
 

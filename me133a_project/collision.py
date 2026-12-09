@@ -241,6 +241,8 @@ class CollisionModel:
         uncertain = pairs[gaps < required]
         if not len(uncertain):
             return True
-        return (depth < MAX_SWEEP_DEPTH
-                and self._check_interval(start, half_step, travel / 2., uncertain, depth + 1)
-                and self._check_interval(halfway, half_step, travel / 2., uncertain, depth + 1))
+        if depth >= MAX_SWEEP_DEPTH:
+            return False
+        half_travel = travel / 2.
+        return (self._check_interval(start, half_step, half_travel, uncertain, depth + 1)
+                and self._check_interval(halfway, half_step, half_travel, uncertain, depth + 1))

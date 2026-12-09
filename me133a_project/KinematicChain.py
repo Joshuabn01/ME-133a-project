@@ -88,12 +88,6 @@ class KinematicChain:
             step.dof = index
         self.dofs = len(moving)
         self.position_limits = np.array([step.limits for step in moving])
-        # Triangle-inequality bound on distance from the base to the tip.
-        self.reach_bound = sum(
-            np.linalg.norm(step.Tshift[:3, 3])
-            + (max(abs(limit) for limit in step.limits) if step.type is JointType.LINEAR else 0.0)
-            for step in self.chain
-        )
 
     def fkin(self, q):
         """Return tip position, rotation, and the linear and angular Jacobian blocks."""
@@ -115,6 +109,7 @@ class KinematicChain:
         Jw = np.zeros((3, self.dofs))
         for i, (joint_type, origin, axis) in enumerate(joints):
             if joint_type is JointType.REVOLUTE:
+                # Revolute motion gives the tip a tangential velocity about the joint axis.
                 Jv[:, i] = cross(axis, tip_position - origin)
                 Jw[:, i] = axis
             else:

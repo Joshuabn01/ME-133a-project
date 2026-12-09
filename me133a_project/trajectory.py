@@ -62,7 +62,6 @@ JOINT_CENTERING_RANGE = 1.3  # rad from either angle limit
 
 
 class TrajectoryNode(Node):
-    # Initialization.
     def __init__(self, name):
         super().__init__(name)
 
@@ -71,7 +70,6 @@ class TrajectoryNode(Node):
             'Wrist_Pitch', 'Wrist_Yaw', 'Wrist_Roll',
         ]
 
-        # Set up the kinematic chain object.
         self.chain = KinematicChain(self, MOUNT, 'tip', self.jointnames)
         velocities = [getattr(self.chain.urdf_limits[name], 'velocity', None)
                       for name in self.jointnames]
@@ -84,7 +82,6 @@ class TrajectoryNode(Node):
                 or self.finger_travel_limit <= 0.0):
             raise ValueError('Invalid URDF limits for the arm or gripper')
 
-        # Define the matching initial joint/task positions.
         self.home_q = np.radians(np.array([0, 0, -30, 60, -30, 0, 0]))
         lower, upper = self.chain.position_limits.T
         if (not np.all(np.isfinite(self.chain.position_limits))
@@ -107,14 +104,15 @@ class TrajectoryNode(Node):
             name: rod_settings(self, name, position)
             for name, position, _ in DEMO_SCENARIOS
         }
-        self.velocity_bounds = {
+        speed_bounds = {
             'rod_linear_speed_override': ROD_LINEAR_SPEED,
             'rod_angular_speed_override': ROD_ANGULAR_SPEED,
         }
-        for key, limits in self.velocity_bounds.items():
+        for key, limits in speed_bounds.items():
             requested = finite_parameter(self, key, -1., adjustable=True)
             if not in_range(requested, limits, override=True):
                 raise ValueError(f'{key} must be -1 or within its speed range')
+        self.parameter_bounds = self.mass_settings.bounds | speed_bounds
         self.red_tolerance = np.radians(finite_parameter(self, 'red_up_tolerance_deg', 5.))
         if not 0. < self.red_tolerance <= pi / 2:
             raise ValueError('red_up_tolerance_deg must be in (0, 90]')
@@ -144,12 +142,12 @@ class TrajectoryNode(Node):
 
         self.pubclock = self.create_publisher(ClockMessage, '/clock', 10)
         self.pubjoint = self.create_publisher(JointState, '/joint_states', 10)
-        self.pubpose  = self.create_publisher(PoseStamped, '/pose', 10)
+        self.pubpose = self.create_publisher(PoseStamped, '/pose', 10)
         self.pubtwist = self.create_publisher(TwistStamped, '/twist', 10)
         self.control_pub = self.create_publisher(
             ParameterEvent, '~/control_state',
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.tfbroad  = tf2_ros.TransformBroadcaster(self)
+        self.tfbroad = tf2_ros.TransformBroadcaster(self)
 
         self.create_service(Trigger, '~/restart', self.restart_demo)
         self.timer = self.create_timer(REFERENCE_STEP, self.update,
@@ -201,7 +199,7 @@ class TrajectoryNode(Node):
     def validate_parameters(self, parameters):
         """Validate slider values before storing the requested parameters."""
         for p in parameters:
-            limits = self.mass_settings.bounds.get(p.name, self.velocity_bounds.get(p.name))
+            limits = self.parameter_bounds.get(p.name)
             if limits is not None and not in_range(p.value, limits, p.name.endswith('_override')):
                 return SetParametersResult(successful=False, reason=f'{p.name} is out of range')
         return SetParametersResult(successful=True)
@@ -219,7 +217,7 @@ class TrajectoryNode(Node):
         fields = {'scenario': self.scenario_name, 'demo_complete': self.trial_complete,
                   'base_default': self.mass_settings.base_default}
         for name, (requested, active) in controls.items():
-            limits = self.mass_settings.bounds.get(name, self.velocity_bounds.get(name))
+            limits = self.parameter_bounds[name]
             fields.update({name: float(requested), name + '.active': float(active),
                            name + '.min': limits[0], name + '.max': limits[1]})
         self.control_pub.publish(ParameterEvent(
@@ -270,11 +268,11 @@ class TrajectoryNode(Node):
 
     def requested_speeds(self):
         """Resolve GUI speed overrides against this scenario's vector and spin."""
-        defaults = self.rod_defaults[self.scenario_name]
+        _, _, default_velocity, _, default_spin = self.rod_defaults[self.scenario_name]
         linear = self.get_parameter('rod_linear_speed_override').value
         angular = self.get_parameter('rod_angular_speed_override').value
-        return (np.linalg.norm(defaults[2]) if linear == -1. else linear,
-                defaults[4] if angular == -1. else angular)
+        return (np.linalg.norm(default_velocity) if linear == -1. else linear,
+                default_spin if angular == -1. else angular)
 
     def plan_intercept(self, approach_duration, retry=False):
         """Choose an upright forecast inside the reach bound and set the approach timing."""
@@ -289,18 +287,19 @@ class TrajectoryNode(Node):
                                            self.t + REFERENCE_STEP + self.closing_time, latest)
         hit = None
         if window is not None:
-            if earliest <= window[1]:
-                hit = self.rod.next_red_up(max(earliest, window[0]), window[1], self.red_tolerance)
+            enter, leave = window
+            if earliest <= leave:
+                hit = self.rod.next_red_up(max(earliest, enter), leave, self.red_tolerance)
             if hit is None:
                 # A rod may leave before the nominal approach finishes.
                 hit = self.rod.next_red_up(*window, self.red_tolerance)
                 if hit is not None:
                     lead = self.closing_time
         self.upright_available = hit is not None
+        if retry and hit is None:
+            self.T_END = min(self.T_END, self.t + TIMEOUT_BRAKE)
+            return
         if retry:
-            if hit is None:
-                self.T_END = min(self.T_END, self.t + TIMEOUT_BRAKE)
-                return
             # The central band admits a grasp from either side. Use the other
             # side on the next pass instead of winding the wrist another turn.
             self.approach_y *= -1
@@ -344,7 +343,8 @@ class TrajectoryNode(Node):
         end = target - self.grasp_offset - self.world_com
         chord = end - start
         length = np.linalg.norm(chord)
-        if length < 1e-9 or np.linalg.norm(end) <= np.linalg.norm(start):
+        start_radius = np.linalg.norm(start)
+        if length < 1e-9 or np.linalg.norm(end) <= start_radius:
             return np.zeros(3)
         along = chord / length
         fraction = -(start @ along) / length
@@ -352,13 +352,14 @@ class TrajectoryNode(Node):
             return np.zeros(3)
         # Changes of grasp attitude in a tight fold can sweep a boom through the
         # mount. Bias the first segment toward the current elbow before turning.
-        radius = min(.35 * self.reach_bound, .97 * np.linalg.norm(start))
+        radius = min(.35 * self.reach_bound, .97 * start_radius)
         closest = start + fraction * chord
         elbow = self.kin.frames['B5'].position - self.kin.center
         elbow = elbow - along * (elbow @ along)
-        if np.linalg.norm(closest) >= radius or np.linalg.norm(elbow) < 1e-9:
+        elbow_length = np.linalg.norm(elbow)
+        if np.linalg.norm(closest) >= radius or elbow_length < 1e-9:
             return np.zeros(3)
-        side = elbow / np.linalg.norm(elbow)
+        side = elbow / elbow_length
         # Solve ||closest + height * side|| = radius on the current elbow side.
         projection = closest @ side
         height = np.sqrt(projection**2 + radius**2 - closest @ closest) - projection
@@ -437,16 +438,18 @@ class TrajectoryNode(Node):
         """Apply Explicit Blending with a joint-limit and elbow preference in its nullspace."""
         # The measured pose is at the previous tick. Feedforward advances it to this
         # tick. Using the new target for feedback too adds a one-step tracking lead.
-        error = ep(self.pd - self.world_com, self.kin.tip_from_com)
-        twist = np.r_[vd + FEEDBACK_GAIN * error, wd + FEEDBACK_GAIN * eR(self.Rd, self.kin.rotation)]
-        J = self.kin.jacobian
-        inverse, nullspace = blended_inverse(J[:, :-1], return_nullspace=True)
+        position_error = ep(self.pd - self.world_com, self.kin.tip_from_com)
+        rotation_error = eR(self.Rd, self.kin.rotation)
+        desired_twist = np.r_[vd + FEEDBACK_GAIN * position_error, wd + FEEDBACK_GAIN * rotation_error]
+        J_arm, J_finger = self.kin.jacobian[:, :-1], self.kin.jacobian[:, -1]
+        inverse, nullspace = blended_inverse(J_arm, return_nullspace=True)
         grip_rate = self.finger_rate(grip)
         # Correct the twist left over from the last achieved arm rate. Reapplying
         # the blended inverse to the entire twist from rest on every tick leaves
         # a steady tracking error along directions whose singular value is below gamma.
         previous = self.previous_arm_rate
-        raw = previous + inverse @ (twist - J[:, :-1] @ previous - J[:, -1] * grip_rate)
+        twist_error = desired_twist - J_arm @ previous - J_finger * grip_rate
+        raw = previous + inverse @ twist_error
         if not np.all(np.isfinite(raw)):
             raise FloatingPointError('nonfinite joint velocity')
         lower, upper = self.chain.position_limits.T
@@ -477,19 +480,19 @@ class TrajectoryNode(Node):
                         self.rod.rod_diameter, self.last_grip) if ready else None
         if gaps is None or np.min(gaps) < -CONTACT_TOLERANCE:
             self.close_started = None
-        elif self.close_started is None and self.last_grip == self.grip_open:
+            return False
+        if self.close_started is None:
             finish = self.t + self.closing_time
-            if (finish <= self.T_END - TIMEOUT_BRAKE
+            if (self.last_grip == self.grip_open and finish <= self.T_END - TIMEOUT_BRAKE
                     and red_end_up(self.rod.free_state(finish)[0], self.red_tolerance)):
                 self.close_started = self.t
-        elif self.close_started is not None:
-            if self.last_grip == self.grip_closed:
-                if self.rod.try_capture(self.t, tool, self.last_grip, self.red_tolerance):
-                    return True
-                self.close_started = None
-            elif (self.t >= self.close_started + self.closing_time
-                  and not red_end_up(rod, self.red_tolerance)):
-                self.close_started = None
+            return False
+        if self.last_grip == self.grip_closed:
+            if self.rod.try_capture(self.t, tool, self.last_grip, self.red_tolerance):
+                return True
+            self.close_started = None
+        elif self.t >= self.close_started + self.closing_time and not red_end_up(rod, self.red_tolerance):
+            self.close_started = None
         return False
 
     def apply_motion(self, preferred, arm_lower, arm_upper, nullspace):
@@ -610,7 +613,7 @@ class TrajectoryNode(Node):
         """Publish arm state and Cartesian references with one shared stamp."""
         self.pubjoint.publish(JointState(
             header=header,
-            name=self.jointnames + ['Gripper_Finger'],
+            name=self.dynamics.joint_names,
             position=self.qd.tolist() + [self.last_grip],
             velocity=qdot.tolist() + [grip_velocity]))
         self.pubpose.publish(PoseStamped(header=header, pose=Pose_from_Rp(self.Rd, self.pd)))
@@ -646,16 +649,16 @@ class TrajectoryNode(Node):
         self.t = trial_tick * REFERENCE_STEP
         if not self.rod_removed and self.rod.tool_rod is None:
             changed = self.rod.set_speeds(self.t, *self.requested_speeds())
-            if changed and self.hold_reason is None and self.transition_tick is None:
-                self.plan_intercept(np.clip(self.T_MOVE - self.t, 2., APPROACH_TIME))
-            elif (self.hold_reason is None and self.transition_tick is None
-                  and self.upright_available and self.close_started is None
-                  and self.intercept_time < self.t < self.T_END - TIMEOUT_BRAKE):
-                # A stationary upright rod has no cone exit. Give that approach a
-                # full stroke past the forecast to establish contact before retrying.
-                if (self.t >= self.intercept_time + self.closing_time
-                        or not red_end_up(self.rod.free_state(self.t)[0], self.red_tolerance)):
-                    self.plan_intercept(max(self.final_approach_time, TRACKING_LEAD), retry=True)
+            if self.hold_reason is None and self.transition_tick is None:
+                if changed:
+                    self.plan_intercept(np.clip(self.T_MOVE - self.t, 2., APPROACH_TIME))
+                elif (self.upright_available and self.close_started is None
+                      and self.intercept_time < self.t < self.T_END - TIMEOUT_BRAKE):
+                    # A stationary upright rod has no cone exit. Allow a full stroke
+                    # past the forecast before retrying.
+                    if (self.t >= self.intercept_time + self.closing_time
+                            or not red_end_up(self.rod.free_state(self.t)[0], self.red_tolerance)):
+                        self.plan_intercept(max(self.final_approach_time, TRACKING_LEAD), retry=True)
         if self.transition_tick is not None:
             self.update_transition(header)
             return

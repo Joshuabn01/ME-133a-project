@@ -67,11 +67,12 @@ class DynamicsDiagnostics:
         dot = marker('system_com', Marker.SPHERE, (1., .86, .10), self.com_size)
         dot.pose.position = point(system.center)
         arrow = marker('angular_momentum', Marker.ARROW, (1., .20, .20), self.line_width)
-        if np.linalg.norm(system.angular) <= 1e-10:
+        angular = system.angular
+        if np.linalg.norm(angular) <= 1e-10:
             arrow.action = Marker.DELETE
         else:
             arrow.scale.y, arrow.scale.z = 2.5 * self.line_width, 4. * self.line_width
-            arrow.points = [point(system.center), point(system.center + self.angular_scale * system.angular)]
+            arrow.points = [point(system.center), point(system.center + self.angular_scale * angular)]
 
         label = marker('measurements', Marker.TEXT_VIEW_FACING,
                        conditioning_color(metrics, self.poor, self.warning), self.text_size)

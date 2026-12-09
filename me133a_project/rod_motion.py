@@ -1,3 +1,5 @@
+"""Forecast the free rod, attach it on contact, and publish its world state."""
+
 import math
 
 import numpy as np
@@ -9,13 +11,12 @@ from utils.TransformHelpers import (
 )
 from visualization_msgs.msg import Marker
 
-from me133a_project.grasp import GRASP_BAND_FRACTION, capture_transform, red_end_up
+from me133a_project.grasp import GRASP_BAND_FRACTION, ORIENTATION_TOLERANCE, capture_transform, red_end_up
 from me133a_project.parameters import ROD_DIAMETER, ROD_LENGTH, ROD_MASS
 from me133a_project.robot_dynamics import rotation
 
 
 class RodSimulation:
-
     def __init__(self, node, time_scale):
         self.time_scale = time_scale
         self.rod_length = ROD_LENGTH
@@ -75,6 +76,7 @@ class RodSimulation:
             return earliest if red[2] >= threshold - 1e-12 else None
         axis = self.rotation_axis
         parallel = axis * (axis @ red)
+        # Rodrigues' formula gives the red axis height as parallel[2] + a cos(theta) + b sin(theta).
         a, b = red[2] - parallel[2], np.cross(axis, red)[2]
         amplitude = math.hypot(a, b)
         if parallel[2] + amplitude < threshold - 1e-12:
@@ -104,10 +106,10 @@ class RodSimulation:
         if a == 0.:
             return (earliest, latest) if c <= 0. else None
         b = velocity @ offset
-        disc = b*b - a*c
-        if disc < 0.:
+        discriminant = b*b - a*c
+        if discriminant < 0.:
             return None
-        root = math.sqrt(disc)
+        root = math.sqrt(discriminant)
         enter = max(earliest, earliest + (-b - root) / a)
         leave = min(latest, earliest + (-b + root) / a)
         return (enter, leave) if enter <= leave else None
@@ -177,15 +179,15 @@ class RodSimulation:
 
     def try_capture(self, elapsed, world_tool, finger_travel, red_tolerance=None):
         """Latch the measured relative pose on upright pad contact."""
-        if self.tool_rod is None and finger_travel is not None:
-            free_rod, _, _ = self.free_state(elapsed)
-            upright = red_end_up(free_rod) if red_tolerance is None else red_end_up(free_rod, red_tolerance)
-            if upright:
-                self.tool_rod = capture_transform(
-                    world_tool, free_rod, self.rod_length, self.rod_diameter, finger_travel
-                )
-                return self.tool_rod is not None
-        return False
+        if self.tool_rod is not None or finger_travel is None:
+            return False
+        free_rod, _, _ = self.free_state(elapsed)
+        tolerance = ORIENTATION_TOLERANCE if red_tolerance is None else red_tolerance
+        if not red_end_up(free_rod, tolerance):
+            return False
+        self.tool_rod = capture_transform(
+            world_tool, free_rod, self.rod_length, self.rod_diameter, finger_travel)
+        return self.tool_rod is not None
 
     def update(self, elapsed, header, world_tool, tool_twist, finger_travel=None):
         """Publish one sample and report whether the rod attached on this step."""
