@@ -61,7 +61,7 @@ class MassProperties:
             raise ValueError(f'{name}: invalid mass, COM, or symmetric inertia tensor')
         moments = np.linalg.eigvalsh(self.inertia)
         if moments[0] <= 0. or moments[2] > moments[0] + moments[1] + 1e-9:
-            raise ValueError(f'{name}: inertia must have positive moments satisfying the triangle inequality')
+            raise ValueError(f'{name}: invalid principal moments of inertia')
         return self
 
 
@@ -128,26 +128,26 @@ class Joint:
 
 @dataclass(frozen=True)
 class Body:
-    mass: float
+    properties: MassProperties
     frame: Frame
     center: np.ndarray
     velocity: np.ndarray
-    inertia: np.ndarray
 
     @classmethod
     def at_frame(cls, props, frame):
         offset = frame.rotation @ props.center
-        R = frame.rotation @ props.rotation
-        return cls(props.mass, frame, frame.position + offset,
-                   frame.velocity + cross(frame.angular, offset), R @ props.inertia @ R.T)
+        return cls(props, frame, frame.position + offset,
+                   frame.velocity + cross(frame.angular, offset))
 
     @property
-    def linear(self):
-        return self.mass * self.velocity
+    def mass(self):
+        return self.properties.mass
 
     @property
     def spin(self):
-        return self.inertia @ self.frame.angular
+        R = self.frame.rotation @ self.properties.rotation
+        inertia = R @ self.properties.inertia @ R.T
+        return inertia @ self.frame.angular
 
 
 def cross(a, b):
@@ -178,7 +178,7 @@ class RobotDynamics:
         for item in robot.findall('joint'):
             kind = item.get('type')
             if kind not in ('fixed', 'revolute', 'continuous', 'prismatic'):
-                raise ValueError(f'Unsupported diagnostic joint type {kind}')
+                raise ValueError(f'Unsupported URDF joint type {kind}')
             parent, child = (item.find(tag).get('link') for tag in ('parent', 'child'))
             roots.discard(child)
             position, R = origin(item.find('origin'))
@@ -186,7 +186,7 @@ class RobotDynamics:
             axis = np.array((axis_element.get('xyz') if axis_element is not None else '1 0 0')
                             .split(), dtype=float)
             norm = np.linalg.norm(axis)
-            if not np.isfinite(norm) or norm == 0.:
+            if axis.shape != (3,) or not np.isfinite(norm) or norm == 0.:
                 raise ValueError(f'{item.get("name")}: invalid joint axis')
             mimic = item.find('mimic')
             mapping = None if mimic is None else (
@@ -251,7 +251,7 @@ class RobotDynamics:
                                         parent.angular + w_add)
         return frames
 
-    def sample(self, joints, world=None, tool_rod=None, rod=None):
+    def sample(self, joints, world, tool_rod, rod):
         """Return link frames and the corresponding rigid bodies."""
         frames = self.link_frames(joints, world)
         bodies = {name: Body.at_frame(props, frames[name]) for name, props in self.properties.items()}
@@ -292,26 +292,18 @@ class Momentum:
     mass: float
     center: np.ndarray
     velocity: np.ndarray
-    linear: np.ndarray
-    spin_by_link: np.ndarray
-    orbital_by_link: np.ndarray
-    mount_angular: np.ndarray
-
-    @property
-    def angular(self):
-        return (self.spin_by_link + self.orbital_by_link).sum(axis=0)
+    angular: np.ndarray
 
 
-def momentum(bodies, mount=ZERO):
-    """Compute component and total momenta about the aggregate COM and mounting origin."""
-    bodies = tuple(bodies)
+def momentum(bodies):
+    """Compute COM velocity and total angular momentum about the system COM."""
     masses = np.array([body.mass for body in bodies])
     positions = np.array([body.center for body in bodies])
-    linear_by_link = np.array([body.linear for body in bodies])
+    linear_by_link = np.array([body.mass * body.velocity for body in bodies])
     mass = masses.sum()
     center = masses @ positions / mass
     linear = linear_by_link.sum(axis=0)
     spin = np.array([body.spin for body in bodies])
     orbital = np.cross(positions - center, linear_by_link)
-    mount_angular = (spin + orbital).sum(axis=0) + cross(center - mount, linear)
-    return Momentum(mass, center, linear/mass, linear, spin, orbital, mount_angular)
+    angular = (spin + orbital).sum(axis=0)
+    return Momentum(mass, center, linear / mass, angular)

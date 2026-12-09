@@ -22,37 +22,21 @@ def conditioning_color(metrics, poor, warning):
 
 
 class JacobianMetrics(NamedTuple):
-    singular_values: np.ndarray
     sigma_min: float
-    sigma_max: float
     condition_number: float
     manipulability: float
     rank: int
 
 
-def scaled_jacobian(Jv, Jw, length=CHARACTERISTIC_LENGTH):
-    """Form [Jv / length; Jw] from two equal 3-by-N blocks with N >= 6."""
-    if not np.isfinite(length) or length <= 0.0:
-        raise ValueError('Characteristic length must be positive and finite')
-    if Jv.ndim != 2 or Jv.shape != Jw.shape or Jv.shape[0] != 3 or Jv.shape[1] < 6:
-        raise ValueError('Jacobian blocks must have equal shape (3, N) with N >= 6')
-    return np.vstack((Jv / length, Jw))
-
-
-def jacobian_metrics(Jv, Jw, length=CHARACTERISTIC_LENGTH):
+def jacobian_metrics(arm_jacobian):
     """Compute the SVD diagnostics for a scaled geometric Jacobian."""
-    scaled = scaled_jacobian(Jv, Jw, length)
+    scaled = np.vstack((arm_jacobian[:3] / CHARACTERISTIC_LENGTH, arm_jacobian[3:]))
     values = np.linalg.svd(scaled, compute_uv=False)
     largest, smallest = float(values[0]), float(values[-1])
-    tolerance = rank_tolerance(scaled, values)
+    tolerance = max(scaled.shape) * np.finfo(values.dtype).eps * largest
     rank = int(np.count_nonzero(values > tolerance))
     condition = largest / smallest if rank == scaled.shape[0] else np.inf
-    return JacobianMetrics(values, smallest, largest, condition, float(np.prod(values)), rank)
-
-
-def rank_tolerance(matrix, singular_values):
-    """Floating-point cutoff for the reported numerical rank."""
-    return max(matrix.shape) * np.finfo(singular_values.dtype).eps * singular_values[0]
+    return JacobianMetrics(smallest, condition, float(np.prod(values)), rank)
 
 
 def orientation_error_angle(desired, actual):

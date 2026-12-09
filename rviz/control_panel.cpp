@@ -133,9 +133,6 @@ private:
     for (const auto & parameter : state.new_parameters) {
       values.emplace(parameter.name, parameter.value);
     }
-    if (values.count("scenario") == 0) {
-      return;
-    }
     base_default_ = values.at("base_default").double_value;
     const auto scenario = QString::fromStdString(values.at("scenario").string_value);
     const bool complete = values.at("demo_complete").bool_value;

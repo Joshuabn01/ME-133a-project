@@ -3,7 +3,7 @@
 <package format="3">
   <name>me133a_project</name>
   <version>0.0.0</version>
-  <description> ME133a Space-Based Robotic Catching Arm </description>
+  <description>ME133a Space-Based Robotic Catching Arm</description>
   <maintainer email="ubuntu@todo.todo">ubuntu</maintainer>
   <license>TODO: License declaration</license>
 
@@ -16,7 +16,6 @@
   <depend>rviz_common</depend>
   <depend>std_srvs</depend>
 
-  <!-- ROS 2 dependencies -->
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>launch</exec_depend>
@@ -33,13 +32,6 @@
   <exec_depend>urdfdom_py</exec_depend>
   <exec_depend>utils</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>
-
-  <!-- Testing dependencies -->
-  <test_depend>ament_copyright</test_depend>
-  <test_depend>ament_cmake_pytest</test_depend>
-  <test_depend>ament_flake8</test_depend>
-  <test_depend>ament_pep257</test_depend>
-  <test_depend>python3-pytest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

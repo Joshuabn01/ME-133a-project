@@ -19,7 +19,7 @@ LINEAR_SPEED_TOLERANCE = 0.08  # m per second of the original trajectory.
 ANGULAR_SPEED_TOLERANCE = 0.15  # rad per second of the original trajectory.
 
 
-def red_end_up(world_rod, tolerance=ORIENTATION_TOLERANCE):
+def red_end_up(world_rod, tolerance):
     """Check the world +Z component of the red cap's direction (rod-local -Z)."""
     return -world_rod[2, 2] >= np.cos(tolerance) - 1e-12
 
@@ -37,8 +37,7 @@ def grasp_ready(world_tool, tool_twist, world_rod, rod_linear, rod_angular,
 
 def pad_gaps(tool_rod, length, diameter, finger_travel):
     """Signed distances from the two pad faces to a band within their height and depth."""
-    if not (length > 0.0 and 0.0 < diameter <= OPEN_PAD_GAP
-            and 0.0 <= finger_travel <= FINGER_TRAVEL_LIMIT):
+    if not 0.0 <= finger_travel <= FINGER_TRAVEL_LIMIT:
         return None
 
     center, axis = tool_rod[:3, 3], tool_rod[:3, 2]
@@ -67,10 +66,3 @@ def pad_gaps(tool_rod, length, diameter, finger_travel):
 
     half_gap = OPEN_PAD_GAP / 2.0 - finger_travel
     return np.array([half_gap + lower[1], half_gap - upper[1]])
-
-
-def capture_transform(world_tool, world_rod, length, diameter, finger_travel):
-    """Return the measured tool-to-rod transform if both pads meet the grasp band."""
-    tool_rod = np.linalg.solve(world_tool, world_rod)
-    gaps = pad_gaps(tool_rod, length, diameter, finger_travel)
-    return tool_rod if gaps is not None and np.all(np.abs(gaps) <= CONTACT_TOLERANCE) else None

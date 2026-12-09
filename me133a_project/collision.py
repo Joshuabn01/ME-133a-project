@@ -27,14 +27,10 @@ class Primitive:
 
 def read_shapes(robot):
     """Prefer collision tags and use the declared visual primitives where absent."""
-    shapes, fallback = [], []
+    shapes = []
     for link in robot.findall('link'):
         name = link.get('name')
-        elements = link.findall('collision')
-        if not elements:
-            elements = link.findall('visual')
-            if elements:
-                fallback.append(name)
+        elements = link.findall('collision') or link.findall('visual')
         for element in elements:
             xyz, R = origin(element.find('origin'))
             geometry = element.find('geometry')
@@ -50,7 +46,7 @@ def read_shapes(robot):
             if half.shape != (3,) or not np.all(np.isfinite(half) & (half > 0.)):
                 raise ValueError(f'{name}: invalid collision primitive dimensions')
             shapes.append(Primitive(name, xyz, R, half, cylinder))
-    return shapes, fallback
+    return shapes
 
 
 def support_radius(local_axes, half, cylinder):
@@ -80,7 +76,7 @@ class CollisionModel:
         self.clearance = clearance
         self.influence = clearance + COLLISION_DAMPING_DISTANCE
         robot = ElementTree.fromstring(xml)
-        self.shapes, self.visual_links = read_shapes(robot)
+        self.shapes = read_shapes(robot)
         if not self.shapes:
             raise ValueError('URDF contains no collision or visual primitives')
         self.centers = np.array([shape.center for shape in self.shapes])

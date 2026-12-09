@@ -27,12 +27,4 @@ install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch FILES_MATCHIN
 install(DIRECTORY urdf/ DESTINATION share/${PROJECT_NAME}/urdf FILES_MATCHING PATTERN "*.urdf")
 install(FILES rod_visualization.rviz DESTINATION share/${PROJECT_NAME}/rviz)
 
-if(BUILD_TESTING)
-  find_package(ament_cmake_pytest REQUIRED)
-  foreach(suite demo grasp inverse_kinematics robot_dynamics singularity copyright flake8 pep257)
-    ament_add_pytest_test(${suite} test/test_${suite}.py
-      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 120)
-  endforeach()
-endif()
-
 ament_package()

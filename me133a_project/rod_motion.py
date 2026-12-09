@@ -1,17 +1,14 @@
-"""Forecast the free rod, attach it on contact, and publish its world state."""
+"""Forecast the free rod and publish the free or attached marker."""
 
 import math
 
 import numpy as np
-from geometry_msgs.msg import Point, PoseStamped, TwistStamped
+from geometry_msgs.msg import Point
 from std_msgs.msg import ColorRGBA
-from utils.TransformHelpers import (
-    Pose_from_T, Quaternion_from_quat, R_from_RPY, T_from_Rp, Twist_from_vw,
-    quat_from_Quaternion,
-)
+from utils.TransformHelpers import Pose_from_T, R_from_RPY, T_from_Rp
 from visualization_msgs.msg import Marker
 
-from me133a_project.grasp import GRASP_BAND_FRACTION, ORIENTATION_TOLERANCE, capture_transform, red_end_up
+from me133a_project.grasp import GRASP_BAND_FRACTION
 from me133a_project.parameters import ROD_DIAMETER, ROD_LENGTH, ROD_MASS
 from me133a_project.robot_dynamics import rotation
 
@@ -24,13 +21,10 @@ class RodSimulation:
         self.rod_mass = ROD_MASS[2]
         self.tool_rod = None
         self.marker = self.create_rod_marker()
-        self.pose_pub = node.create_publisher(PoseStamped, '/rod/pose', 10)
-        self.twist_pub = node.create_publisher(TwistStamped, '/rod/twist', 10)
         self.marker_pub = node.create_publisher(Marker, '/rod/marker', 10)
 
     def reset(self, position, rpy, velocity, axis, angular_speed):
         """Start an independent world trajectory for the next rod."""
-        self.initial_position = position
         self.epoch_time = 0.
         self.epoch_position = position
         self.epoch_rotation = R_from_RPY(*rpy)
@@ -40,7 +34,6 @@ class RodSimulation:
         self.linear_velocity = velocity
         self.angular_speed = angular_speed
         self.tool_rod = None
-        self.last_quaternion = None
 
     def remove_marker(self, header):
         """Remove the active target from RViz."""
@@ -163,52 +156,11 @@ class RodSimulation:
             marker.colors.extend([red] * 3 + [blue] * 3)
         return marker
 
-    def free_state(self, elapsed):
-        """Return the free rod transform and world-frame twist at this sample."""
-        return (T_from_Rp(self.orientation_at(elapsed), self.position_at(elapsed)),
-                self.linear_velocity, self.angular_speed * self.rotation_axis)
+    def free_pose(self, elapsed):
+        return T_from_Rp(self.orientation_at(elapsed), self.position_at(elapsed))
 
-    def state(self, elapsed, world_tool, tool_twist):
-        """Return the same free or attached world pose and twist used for publishing."""
-        if self.tool_rod is None:
-            return self.free_state(elapsed)
-        world_rod = world_tool @ self.tool_rod
-        angular = tool_twist[3:]
-        offset = world_rod[:3, 3] - world_tool[:3, 3]
-        return world_rod, tool_twist[:3] + np.cross(angular, offset), angular
-
-    def try_capture(self, elapsed, world_tool, finger_travel, red_tolerance=None):
-        """Latch the measured relative pose on upright pad contact."""
-        if self.tool_rod is not None or finger_travel is None:
-            return False
-        free_rod, _, _ = self.free_state(elapsed)
-        tolerance = ORIENTATION_TOLERANCE if red_tolerance is None else red_tolerance
-        if not red_end_up(free_rod, tolerance):
-            return False
-        self.tool_rod = capture_transform(
-            world_tool, free_rod, self.rod_length, self.rod_diameter, finger_travel)
-        return self.tool_rod is not None
-
-    def update(self, elapsed, header, world_tool, tool_twist, finger_travel=None):
-        """Publish one sample and report whether the rod attached on this step."""
-        captured = self.try_capture(elapsed, world_tool, finger_travel)
-        self.publish(elapsed, header, world_tool, tool_twist)
-        return captured
-
-    def publish(self, elapsed, header, world_tool, tool_twist):
-        """Publish the pose and twist for the current attachment state."""
-        world_rod, linear, angular = self.state(elapsed, world_tool, tool_twist)
-
-        pose = Pose_from_T(world_rod)
-        quaternion = quat_from_Quaternion(pose.orientation)
-        if self.last_quaternion is not None and np.dot(quaternion, self.last_quaternion) < 0.0:
-            quaternion = -quaternion
-            pose.orientation = Quaternion_from_quat(quaternion)
-        self.last_quaternion = quaternion
-        self.pose_pub.publish(PoseStamped(header=header, pose=pose))
-        self.twist_pub.publish(TwistStamped(header=header, twist=Twist_from_vw(linear, angular)))
-
+    def publish(self, header, world_rod):
         # RViz applies this one rigid transform to the whole rod surface.
         self.marker.header = header
-        self.marker.pose = pose
+        self.marker.pose = Pose_from_T(world_rod)
         self.marker_pub.publish(self.marker)

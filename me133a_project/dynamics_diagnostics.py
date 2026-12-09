@@ -5,7 +5,7 @@ from geometry_msgs.msg import Point
 from visualization_msgs.msg import Marker, MarkerArray
 
 from me133a_project.parameters import finite_parameter
-from me133a_project.robot_dynamics import Frame, IDENTITY, MOUNT, ZERO, RobotDynamics, momentum
+from me133a_project.robot_dynamics import Frame, IDENTITY, ZERO, RobotDynamics, momentum
 from me133a_project.singularity import (
     CONDITIONING_POOR_SIGMA, CONDITIONING_WARNING_SIGMA, conditioning_color,
 )
@@ -49,8 +49,8 @@ class DynamicsDiagnostics:
         """Compute and draw all three markers from the same published joint state."""
         base = Frame(base_position, IDENTITY, base_velocity, ZERO)
         joints = dict(zip(self.joint_names, zip(positions, rates)))
-        frames, bodies = self.model.sample(joints, base, tool_rod, self.rod_inertia)
-        system = momentum(bodies.values(), frames[MOUNT].position)
+        _, bodies = self.model.sample(joints, base, tool_rod, self.rod_inertia)
+        system = momentum(bodies.values())
 
         def point(value):
             return Point(x=float(value[0]), y=float(value[1]), z=float(value[2]))

@@ -1,20 +1,17 @@
-"""Velocity-level inverse kinematics and URDF-bounded integration."""
+"""Explicit Blending and joint-rate constraints."""
 
 import numpy as np
 
 
-def blended_inverse(J, gamma=1.0, return_nullspace=False):
-    """Apply Explicit Blending and optionally return the exact task-null projector."""
-    if not np.isfinite(gamma) or gamma <= 0:
-        raise ValueError('gamma must be finite and positive')
-    U, s, Vt = np.linalg.svd(J, full_matrices=return_nullspace)
+def blended_inverse(J):
+    """Return the Explicit Blending inverse and the task nullspace projector."""
+    gamma = 1.0
+    U, s, Vt = np.linalg.svd(J)
     gains = np.empty_like(s)
     for i, sigma in enumerate(s):
         gains[i] = 1.0 / sigma if sigma >= gamma else sigma / gamma**2
     inverse = (Vt[:len(s)].T * gains) @ U[:, :len(s)].T
-    if not return_nullspace:
-        return inverse
-    rank = np.count_nonzero(s > max(J.shape) * np.finfo(s.dtype).eps * s.max(initial=0.))
+    rank = np.count_nonzero(s > max(J.shape) * np.finfo(s.dtype).eps * s[0])
     null = Vt[rank:]
     return inverse, null.T @ null
 
@@ -65,16 +62,3 @@ def constrained_rates(preferred, lower, upper, nullspace, clearance_rows, cleara
     if np.any(blocked):
         rates *= min(clearance_rates[blocked] / approach[blocked])
     return rates
-
-
-def integrate_limited(q, velocity, dt, speed_limits, position_limits, speed_scale=1.0):
-    """Integrate uniformly scaled rates limited by the remaining joint travel."""
-    q = np.asarray(q)
-    magnitude = np.abs(velocity)
-    exceeds_limit = magnitude > speed_limits
-    scales = np.divide(speed_limits, magnitude, out=np.ones_like(magnitude),
-                       where=exceeds_limit)
-    rate = np.clip(speed_scale * min(scales) * velocity,
-                   *((position_limits - q[:, None]) / dt).T)
-    bounded = q + dt * rate
-    return bounded, (bounded - q) / dt
