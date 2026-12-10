@@ -416,6 +416,9 @@ class TrajectoryNode(Node):
         return pd, vd / TIME_SCALE, Rd, wd / TIME_SCALE, grip
 
     def command_arm(self, vd, wd, grip, speed_scale=1.0):
+        """Apply Explicit Blending with posture and collision repulsion in the task null space."""
+        # The measured pose is at the previous tick. Feedforward advances it to this
+        # tick. Using the new target for feedback too adds a one-step tracking lead.
         ptip = self.tool_position - self.world_com
         Rtip = self.Rtip
         J = self.J
@@ -429,6 +432,9 @@ class TrajectoryNode(Node):
         (Jinv, N) = blended_inverse(J)
         griprate = self.finger_rate(grip)
 
+        # Correct the twist left over from the last achieved arm rate. Reapplying
+        # the blended inverse to the entire twist from rest on every tick leaves
+        # a steady tracking error along directions whose singular value is below gamma.
         qddotlast = self.previous_arm_rate
         xrerr = xr - J @ qddotlast - Jgrip * griprate
         qddot = qddotlast + Jinv @ xrerr
@@ -439,6 +445,7 @@ class TrajectoryNode(Node):
         nearmin = np.maximum(1 - (self.qd - qmin)/JOINT_CENTERING_RANGE, 0)
         nearmax = np.maximum(1 - (qmax - self.qd)/JOINT_CENTERING_RANGE, 0)
         qsec = 0.5 * self.urdf_speed_limits * (nearmin**2 - nearmax**2)
+        # Maintain some elbow bend unless the demo is deliberately extending.
         elbow = (self.qd[3] + pi) % tau - pi
         if not self.reach_only:
             qsec[3] += 0.012 * np.tanh(elbow/0.04) * max(1 - abs(elbow)/0.3, 0)**2
@@ -484,6 +491,7 @@ class TrajectoryNode(Node):
         return False
 
     def apply_motion(self, rates):
+        """Accept a sampled step or reduce all rates together and retry."""
         if not np.all(np.isfinite(rates)):
             raise FloatingPointError('nonfinite joint velocity')
         if not np.any(rates):

@@ -21,6 +21,7 @@ def blended_inverse(J):
 
 
 def joint_velocity_bounds(q, qdotmax, position_limits, T):
+    """Brake outward motion proportionally to the remaining angle to each stop."""
     qmin, qmax = position_limits.T
     lower = np.maximum(-qdotmax, (qmin - q)/T)
     upper = np.minimum( qdotmax, (qmax - q)/T)
