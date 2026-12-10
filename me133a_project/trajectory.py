@@ -5,10 +5,7 @@ from math import pi, tau
 import numpy as np
 import rclpy
 import tf2_ros
-from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
-from rclpy.time import Time
-from rosgraph_msgs.msg import Clock as ClockMessage
 from geometry_msgs.msg import TransformStamped
 from rcl_interfaces.msg import ParameterEvent, SetParametersResult
 from rclpy.parameter import Parameter
@@ -26,8 +23,10 @@ from me133a_project.dynamics_diagnostics import DynamicsDiagnostics
 from me133a_project.grasp import (
     CONTACT_TOLERANCE, FINGER_TRAVEL_LIMIT, OPEN_PAD_GAP, grasp_ready, pad_gaps, red_end_up,
 )
-from me133a_project.inverse_kinematics import blended_inverse, constrained_rates, joint_velocity_bounds
+from me133a_project.inverse_kinematics import blended_inverse, joint_velocity_bounds
 from me133a_project.parameters import (
+    COLLISION_ACTIVATION_DISTANCE, COLLISION_ATTEMPTS, COLLISION_CLEARANCE,
+    COLLISION_RATE_REDUCTION, COLLISION_REPULSION_GAIN, COLLISION_SAMPLES,
     ROD_ANGULAR_SPEED, ROD_LINEAR_SPEED, MassSettings, finite_parameter, in_range, rod_settings,
 )
 from me133a_project.robot_dynamics import IDENTITY, MOUNT, rod_properties
@@ -53,7 +52,7 @@ TIME_SCALE = 50
 REFERENCE_STEP = 0.01
 SIMULATION_STEP = TIME_SCALE * REFERENCE_STEP
 FEEDBACK_GAIN = 20.0 / TIME_SCALE
-BRAKING_HORIZON = 4.0 * SIMULATION_STEP
+JOINT_LIMIT_HORIZON = 4.0 * SIMULATION_STEP
 JOINT_CENTERING_RANGE = 1.3  # rad from either angle limit
 
 
@@ -115,22 +114,21 @@ class TrajectoryNode(Node):
             self, self.chain.urdf_xml, TIME_SCALE, [*arm_joints, 'Gripper_Finger'],
             self.mass_settings.estimates,
         )
-        clearance = finite_parameter(self, 'collision_clearance', .012)
-        if clearance < 0.:
-            raise ValueError('collision_clearance must be nonnegative')
+        clearance = finite_parameter(self, 'collision_clearance', COLLISION_CLEARANCE)
+        activation = finite_parameter(self, 'collision_activation_distance', COLLISION_ACTIVATION_DISTANCE)
+        self.repulsion_gain = finite_parameter(self, 'collision_repulsion_gain', COLLISION_REPULSION_GAIN)
+        if clearance < 0. or activation <= clearance or self.repulsion_gain < 0.:
+            raise ValueError('Collision distances require 0 <= clearance < activation and a nonnegative gain')
         self.collision = CollisionModel(self.chain.urdf_xml, self.dynamics.model,
-                                        self.dynamics.joint_names, clearance)
+                                        self.dynamics.joint_names, clearance, activation, COLLISION_SAMPLES)
         self.reach_bound = self.dynamics.model.open_reach_bound()
         self.initial_base = finite_parameter(self, 'initial_base_position', [0., 0., 0.])
         self.tick = -1
         self.reset_demo()
-        home = self.collision.poses(self.kin.frames)
-        gaps, _ = self.collision.separations(home, self.collision.pairs, clearance)
-        if np.any(gaps < clearance):
+        if self.collision.minimum_clearance(self.kin.frames) < clearance:
             raise ValueError('Home configuration lacks collision clearance')
         self.add_on_set_parameters_callback(self.validate_parameters)
 
-        self.pubclock = self.create_publisher(ClockMessage, '/clock', 10)
         self.pubjoint = self.create_publisher(JointState, '/joint_states', 10)
         self.control_pub = self.create_publisher(
             ParameterEvent, '~/control_state',
@@ -138,7 +136,18 @@ class TrajectoryNode(Node):
         self.tfbroad = tf2_ros.TransformBroadcaster(self)
 
         self.create_service(Trigger, '~/restart', self.restart_demo)
-        self.create_timer(REFERENCE_STEP, self.update, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.get_logger().info("Waiting for a /joint_states subscriber...")
+        while(not self.count_subscribers('/joint_states')):
+            pass
+
+        self.dt    = REFERENCE_STEP
+        self.now   = self.get_clock().now()
+        self.timer = self.create_timer(self.dt, self.update)
+        self.get_logger().info("Running with dt of %f seconds (%fHz)" %
+                               (self.dt, 1/self.dt))
+
+    def shutdown(self):
+        self.destroy_node()
 
     def reset_demo(self):
         """Restart the scenario sequence from home while keeping ROS time monotonic."""
@@ -159,24 +168,23 @@ class TrajectoryNode(Node):
         response.message = 'Demo restarted'
         return response
 
-    @property
-    def base_position(self):
-        return self.world_com - self.kin.center
-
-    @property
-    def tool_position(self):
-        return self.world_com + self.kin.tip_from_com
-
     def update_kinematics(self, base_position=None):
-        """Hold the world COM fixed between events. At a mass change, keep the base in place."""
         positions = dict(zip(self.dynamics.joint_names, [*self.qd, self.last_grip]))
         self.kin = self.dynamics.model.com_kinematics(
             positions, self.rod.tool_rod, self.dynamics.rod_inertia)
         if base_position is not None:
             self.world_com = base_position + self.kin.center
 
+        (ptip, Rtip, Jv, Jw) = self.chain.fkin(self.qd)
+        Jcom = self.kin.Jcom
+        self.base_position = self.world_com - self.kin.center
+        self.tool_position = self.base_position + ptip
+        self.Rtip = Rtip
+        self.J = np.vstack((Jv - Jcom[:, :-1], Jw))
+        self.Jgrip = np.concatenate((-Jcom[:, -1], np.zeros(3)))
+
     def tool_pose(self):
-        return T_from_Rp(self.kin.rotation, self.tool_position)
+        return T_from_Rp(self.Rtip, self.tool_position)
 
     def validate_parameters(self, parameters):
         """Validate slider values before storing the requested parameters."""
@@ -294,11 +302,11 @@ class TrajectoryNode(Node):
         self.grasp_offset = PREGRASP_DISTANCE * self.approach_y * self.reference_rod_rotation[:, 1]
         self.approach_bend = self.elbow_approach_offset()
         start = self.reference_rod_rotation @ Rotz(pi)
-        self.start_axis, self.start_angle = axisangle_from_R(start.T @ self.kin.rotation)
+        self.start_axis, self.start_angle = axisangle_from_R(start.T @ self.Rtip)
         if self.start_angle > pi:
             self.start_angle -= tau
         self.close_started = None
-        self.pd, self.Rd = self.approach_start_p, self.kin.rotation
+        self.pd, self.Rd = self.approach_start_p, self.Rtip
         self.previous_arm_rate = np.zeros_like(self.qd)
 
     def elbow_approach_offset(self):
@@ -340,23 +348,28 @@ class TrajectoryNode(Node):
             start = self.plan_start
             if np.any(self.approach_bend):
                 start += .45 * (split - start)
-            s, sd = goto(max(0., elapsed - start), split - start, 0., 1.)
-            rotation = self.reference_rod_rotation @ Rotz(pi - s * self.grasp_yaw)
-            angular = -sd * (self.grasp_yaw * rotation[:, 2]
-                             + self.start_angle * (rotation @ self.start_axis))
-            return rotation @ Rotn(self.start_axis, (1. - s) * self.start_angle), angular
+            (s, sdot) = goto(max(0., elapsed - start), split - start, 0., 1.)
+            Rd = self.reference_rod_rotation @ Rotz(pi - s * self.grasp_yaw)
+            wd = -sdot * (self.grasp_yaw * Rd[:, 2] + self.start_angle * (Rd @ self.start_axis))
+            Rd = Rd @ Rotn(self.start_axis, (1. - s) * self.start_angle)
+            return (Rd, wd)
         if elapsed < self.T_MOVE:
-            s, sd = goto(elapsed - split, self.final_approach_time, 0., 1.)
+            (s, sdot) = goto(elapsed - split, self.final_approach_time, 0., 1.)
             phase = spin * (elapsed - self.intercept_time)
-            rotation = Rotn(axis, s * phase) @ self.reference_rod_rotation @ self.rod_to_tool
-            return rotation, axis * (sd * phase + s * spin)
+            Rd = Rotn(axis, s * phase) @ self.reference_rod_rotation @ self.rod_to_tool
+            wd = axis * (sdot * phase + s * spin)
+            return (Rd, wd)
         if self.capture_time is None:
-            return self.rod.orientation_at(elapsed) @ self.rod_to_tool, spin * axis
+            Rd = self.rod.orientation_at(elapsed) @ self.rod_to_tool
+            wd = spin * axis
+            return (Rd, wd)
 
         remaining = max(1. - (elapsed - self.capture_time) / STABILIZATION_TIME, 0.)
         angle = spin * STABILIZATION_TIME * (1. - remaining**4) / 4.
-        at_capture = self.rod.orientation_at(self.capture_time) @ self.rod_to_tool
-        return Rotn(axis, angle) @ at_capture, spin * remaining**3 * axis
+        Rcapture = self.rod.orientation_at(self.capture_time) @ self.rod_to_tool
+        Rd = Rotn(axis, angle) @ Rcapture
+        wd = spin * remaining**3 * axis
+        return (Rd, wd)
 
     def approach_reference(self, elapsed, rotation, angular):
         """Blend into the moving pregrasp, then close the gap relative to the rod."""
@@ -364,15 +377,17 @@ class TrajectoryNode(Node):
         velocity = np.zeros(3) if self.reach_only else self.rod.linear_velocity * TIME_SCALE
         split = self.T_MOVE - self.final_approach_time
         if elapsed < split:
-            s, sdot = goto(elapsed - self.plan_start, split - self.plan_start, 0., 1.)
-            delta = target - self.grasp_offset - self.approach_start_p
-            position = self.approach_start_p + s * delta + 4. * s * (1. - s) * self.approach_bend
-            rate = sdot * (delta + 4. * (1. - 2. * s) * self.approach_bend) + s * velocity
-            return position, rate
-        s, sdot = goto(elapsed - split, self.final_approach_time, 0., 1.)
+            (s, sdot) = goto(elapsed - self.plan_start, split - self.plan_start, 0., 1.)
+            p0 = self.approach_start_p
+            pf = target - self.grasp_offset
+            pd = p0 + (pf - p0) * s + 4. * s * (1. - s) * self.approach_bend
+            vd = (pf - p0) * sdot + 4. * (1. - 2. * s) * sdot * self.approach_bend + s * velocity
+            return (pd, vd)
+        (s, sdot) = goto(elapsed - split, self.final_approach_time, 0., 1.)
         offset = PREGRASP_DISTANCE * rotation[:, 0]
-        return (target - (1. - s) * offset,
-                velocity + sdot * offset - (1. - s) * np.cross(angular, offset))
+        pd = target - (1. - s) * offset
+        vd = velocity + sdot * offset - (1. - s) * np.cross(angular, offset)
+        return (pd, vd)
 
     def arm_reference(self):
         """Return the current Cartesian and finger references."""
@@ -401,37 +416,40 @@ class TrajectoryNode(Node):
         return pd, vd / TIME_SCALE, Rd, wd / TIME_SCALE, grip
 
     def command_arm(self, vd, wd, grip, speed_scale=1.0):
-        """Apply Explicit Blending with a joint-limit and elbow preference in its nullspace."""
-        # The measured pose is at the previous tick. Feedforward advances it to this
-        # tick. Using the new target for feedback too adds a one-step tracking lead.
-        position_error = ep(self.pd - self.world_com, self.kin.tip_from_com)
-        rotation_error = eR(self.Rd, self.kin.rotation)
-        desired_twist = np.r_[vd + FEEDBACK_GAIN * position_error, wd + FEEDBACK_GAIN * rotation_error]
-        J_arm, J_finger = self.kin.jacobian[:, :-1], self.kin.jacobian[:, -1]
-        inverse, nullspace = blended_inverse(J_arm)
-        grip_rate = self.finger_rate(grip)
-        # Correct the twist left over from the last achieved arm rate. Reapplying
-        # the blended inverse to the entire twist from rest on every tick leaves
-        # a steady tracking error along directions whose singular value is below gamma.
-        previous = self.previous_arm_rate
-        twist_error = desired_twist - J_arm @ previous - J_finger * grip_rate
-        raw = previous + inverse @ twist_error
-        if not np.all(np.isfinite(raw)):
+        ptip = self.tool_position - self.world_com
+        Rtip = self.Rtip
+        J = self.J
+        Jgrip = self.Jgrip
+        lam = FEEDBACK_GAIN
+
+        vr = vd + lam * ep(self.pd - self.world_com, ptip)
+        wr = wd + lam * eR(self.Rd, Rtip)
+        xr = np.concatenate((vr, wr))
+
+        (Jinv, N) = blended_inverse(J)
+        griprate = self.finger_rate(grip)
+
+        qddotlast = self.previous_arm_rate
+        xrerr = xr - J @ qddotlast - Jgrip * griprate
+        qddot = qddotlast + Jinv @ xrerr
+        if not np.all(np.isfinite(qddot)):
             raise FloatingPointError('nonfinite joint velocity')
-        lower, upper = self.chain.position_limits.T
-        near_lower = np.maximum(1. - (self.qd - lower) / JOINT_CENTERING_RANGE, 0.)
-        near_upper = np.maximum(1. - (upper - self.qd) / JOINT_CENTERING_RANGE, 0.)
-        posture = .5 * self.urdf_speed_limits * (near_lower**2 - near_upper**2)
-        # Maintain some elbow bend unless the demo is deliberately extending.
+
+        qmin, qmax = self.chain.position_limits.T
+        nearmin = np.maximum(1 - (self.qd - qmin)/JOINT_CENTERING_RANGE, 0)
+        nearmax = np.maximum(1 - (qmax - self.qd)/JOINT_CENTERING_RANGE, 0)
+        qsec = 0.5 * self.urdf_speed_limits * (nearmin**2 - nearmax**2)
         elbow = (self.qd[3] + pi) % tau - pi
         if not self.reach_only:
-            posture[3] += .012 * np.tanh(elbow / .04) * max(1. - abs(elbow) / .3, 0.)**2
-        raw += nullspace @ (posture - previous)
-        scale = max(1., np.max(np.abs(raw) / self.urdf_speed_limits))
-        lower, upper = joint_velocity_bounds(self.qd, self.urdf_speed_limits,
-                                             self.chain.position_limits, BRAKING_HORIZON)
-        rates = np.r_[speed_scale * raw / scale, grip_rate]
-        return self.apply_motion(rates, lower * speed_scale, upper * speed_scale, nullspace)
+            qsec[3] += 0.012 * np.tanh(elbow/0.04) * max(1 - abs(elbow)/0.3, 0)**2
+        qrep = self.collision.repulsion(self.kin.frames)
+        qddot = qddot + N @ (qsec - qddotlast + self.repulsion_gain * qrep)
+
+        scale = max(1, np.max(np.abs(qddot) / self.urdf_speed_limits))
+        qdotmin, qdotmax = joint_velocity_bounds(self.qd, self.urdf_speed_limits,
+                                                 self.chain.position_limits, JOINT_LIMIT_HORIZON)
+        qddot = speed_scale * np.clip(qddot / scale, qdotmin, qdotmax)
+        return self.apply_motion(np.r_[qddot, griprate])
 
     def finger_rate(self, target):
         """Propose the URDF-bounded finger rate without changing the state."""
@@ -465,28 +483,20 @@ class TrajectoryNode(Node):
             self.close_started = None
         return False
 
-    def apply_motion(self, preferred, arm_lower, arm_upper, nullspace):
-        """Certify the joint and finger motion before committing either position."""
-        if not np.any(preferred):
-            return np.zeros_like(self.qd), 0.
-        col = self.collision
-        poses = col.poses(self.kin.frames)
-        gaps, normals = col.separations(poses, col.pairs, col.influence)
-        rows, minimum = col.rate_constraints(self.kin.frames, poses, gaps, normals, BRAKING_HORIZON)
-        grip_rate = preferred[-1]
-        lower, upper = np.r_[arm_lower, min(0., grip_rate)], np.r_[arm_upper, max(0., grip_rate)]
-        rates = constrained_rates(preferred, lower, upper, nullspace, rows, minimum)
+    def apply_motion(self, rates):
         if not np.all(np.isfinite(rates)):
-            raise FloatingPointError('nonfinite constrained joint velocity')
+            raise FloatingPointError('nonfinite joint velocity')
+        if not np.any(rates):
+            return np.zeros_like(self.qd), 0.
         current = np.r_[self.qd, self.last_grip]
-        for _ in range(8):
-            change = SIMULATION_STEP * rates
-            if col.safe_step(current, change, gaps):
+        change = SIMULATION_STEP * rates
+        for _ in range(COLLISION_ATTEMPTS):
+            if self.collision.safe_step(current, change):
                 proposed = current + change
                 self.qd, self.last_grip = proposed[:-1], proposed[-1]
                 actual = (proposed - current) / SIMULATION_STEP
                 return actual[:-1], actual[-1]
-            rates *= .5
+            change *= COLLISION_RATE_REDUCTION
         return np.zeros_like(self.qd), 0.
 
     def hold_arm(self, reason):
@@ -506,7 +516,7 @@ class TrajectoryNode(Node):
 
         self.transition_tick = self.tick
         self.transition_grip = self.last_grip
-        self.retreat_start, self.retreat_rotation = self.tool_position, self.kin.rotation
+        self.retreat_start, self.retreat_rotation = self.tool_position, self.Rtip
         self.retreat_duration = RETREAT_DURATION if failed else 0.0
         if failed:
             away = self.retreat_start - self.rod.position_at(self.t)
@@ -525,7 +535,7 @@ class TrajectoryNode(Node):
                 self.update_kinematics(base_position=self.base_position)
             self.rod_removed = True
         grip = (1.0 - s) * self.transition_grip
-        pd, Rd = self.tool_position, self.kin.rotation
+        pd, Rd = self.tool_position, self.Rtip
         qdot = np.zeros_like(self.qd)
         if elapsed >= RELEASE_DURATION and self.retreat_duration > 0.0 and not trial_done:
             t = min(elapsed - RELEASE_DURATION, self.retreat_duration)
@@ -539,8 +549,7 @@ class TrajectoryNode(Node):
                 self.get_logger().warning(f'{self.scenario_name}: retreat stopped at last valid pose')
                 self.retreat_duration = 0.0
         else:
-            qdot, grip_velocity = self.apply_motion(
-                np.r_[qdot, self.finger_rate(grip)], qdot, qdot, np.zeros((len(qdot), len(qdot))))
+            qdot, grip_velocity = self.apply_motion(np.r_[qdot, self.finger_rate(grip)])
 
         self.pd, self.Rd = pd, Rd
         self.previous_arm_rate = qdot
@@ -586,15 +595,15 @@ class TrajectoryNode(Node):
     def publish_dynamics(self, header, qdot, grip_velocity):
         """Use the arm, fingers, and attached payload at this exact clock tick."""
         rates = np.r_[qdot, grip_velocity]
-        metrics = jacobian_metrics(self.kin.jacobian[:, :-1])  # Omit the finger column.
+        metrics = jacobian_metrics(self.J)  # Omit the finger column.
         self.dynamics.publish(header, np.r_[self.qd, self.last_grip], rates, self.base_position,
                               -self.kin.Jcom @ rates, self.rod.tool_rod, metrics)
 
     def update(self):
         # Fixed simulation step with one ROS timestamp for all outputs.
         self.tick += 1
-        stamp = Time(nanoseconds=round((1.0 + self.tick * SIMULATION_STEP) * 1e9)).to_msg()
-        self.pubclock.publish(ClockMessage(clock=stamp))
+        self.now = self.now + rclpy.time.Duration(seconds=self.dt)
+        stamp = self.now.to_msg()
         header = Header(stamp=stamp, frame_id='world')
         if self.tick % 20 == 0:
             self.publish_control_state(stamp)
@@ -640,7 +649,7 @@ class TrajectoryNode(Node):
                 self.hold_arm('numerical error')
 
         if self.failure_time is not None:
-            pd, Rd = self.tool_position, self.kin.rotation
+            pd, Rd = self.tool_position, self.Rtip
 
         self.pd, self.Rd = pd, Rd
         self.previous_arm_rate = qdot
@@ -650,7 +659,7 @@ class TrajectoryNode(Node):
         if (self.rod.tool_rod is None and self.failure_time is None and self.upright_available
                 and self.T_MOVE <= self.t <= self.T_END - TIMEOUT_BRAKE):
             free_pose = self.rod.free_pose(self.t)
-            tool_twist = self.kin.jacobian @ np.r_[qdot, grip_velocity]
+            tool_twist = self.J @ qdot + self.Jgrip * grip_velocity
             captured = self.update_grasp(
                 self.tool_pose(), tool_twist, free_pose,
                 self.rod.linear_velocity, self.rod.angular_speed * self.rod.rotation_axis)
@@ -670,17 +679,9 @@ class TrajectoryNode(Node):
         self.finish_trial_if_ready()
 
 
-def main():
-    """Run the rod interception node until shutdown."""
-    rclpy.init()
-    trajectory = None
-    try:
-        trajectory = TrajectoryNode('trajectory')
-        rclpy.spin(trajectory)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        if trajectory is not None:
-            trajectory.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+def main(args=None):
+    rclpy.init(args=args)
+    trajectory = TrajectoryNode('trajectory')
+    rclpy.spin(trajectory)
+    trajectory.shutdown()
+    rclpy.shutdown()
