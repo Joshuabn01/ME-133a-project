@@ -1,0 +1,6 @@
+<library path="me133a_control_panel">
+  <class name="me133a_project/Controls" type="me133a_project::ControlPanel"
+         base_class_type="rviz_common::Panel">
+    <description>Adjust rod motion and spacecraft and rod masses.</description>
+  </class>
+</library>

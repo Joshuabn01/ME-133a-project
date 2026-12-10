@@ -1,11 +1,31 @@
-"""Launch the Canadarm trajectory and spinning rod together in RViz."""
+"""Launch the Canadarm rod capture demo in RViz."""
 
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import Shutdown
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, Shutdown
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+
+def launch_trajectory(context):
+    """Start the trajectory with its defaults or a YAML parameter file."""
+    params_file = LaunchConfiguration('params_file').perform(context)
+    parameters = []
+    if params_file:
+        path = Path(params_file).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f'params_file does not exist: {path}')
+        parameters.append(path)
+    return [Node(
+        name='trajectory',
+        package='me133a_project',
+        executable='trajectory',
+        output='screen',
+        parameters=parameters,
+        on_exit=Shutdown(reason='trajectory stopped; see its output above'),
+    )]
 
 
 def generate_launch_description():
@@ -20,7 +40,8 @@ def generate_launch_description():
         package='robot_state_publisher',
         executable='robot_state_publisher',
         output='screen',
-        parameters=[{'robot_description': robot_description}],
+        parameters=[{'robot_description': robot_description, 'publish_frequency': 100.0,
+                     'use_sim_time': True}],
     )
 
     node_rviz = Node(
@@ -29,29 +50,14 @@ def generate_launch_description():
         executable='rviz2',
         output='screen',
         arguments=['-d', str(rviz_config)],
+        parameters=[{'use_sim_time': True}],
         on_exit=Shutdown(),
     )
 
-    node_trajectory = Node(
-        name='trajectory',
-        package='me133a_project',
-        executable='trajectory',
-        output='screen',
-    )
-
-    node_rod_motion = Node(
-        name='rod_motion',
-        package='me133a_project',
-        executable='rod_motion',
-        output='screen',
-        # Keep the rod's path clear of the Canadarm mounting base.
-        parameters=[{'y_offset': 1.35}],
-        on_exit=Shutdown(reason='rod_motion stopped; see its output above'),
-    )
-
     return LaunchDescription([
+        DeclareLaunchArgument('params_file', default_value='',
+                              description='Optional ROS YAML file for /trajectory parameters'),
         node_robot_state_publisher,
         node_rviz,
-        node_trajectory,
-        node_rod_motion,
+        OpaqueFunction(function=launch_trajectory),
     ])

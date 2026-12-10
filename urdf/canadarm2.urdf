@@ -10,28 +10,8 @@ inertia tensor was taken as defined with respect to the link frame.
 
 
 <robot name="Canadarm2">
-  <!-- World frame for RViz and the kinematic chain -->
-  <link name="world"/>
-  <joint name="placement" type="fixed">
-    <parent link="world"/>
-    <child  link="Base_SSRMS"/>
-    <origin xyz="0 0 0" rpy="0 0 0"/>
-  </joint>
+  <!-- The trajectory node publishes the translating world-to-Base_SSRMS transform. -->
 
-  <!-- Colors (original four kept for compatibility) -->
-  <material name="Grey">
-    <color rgba="0.2 0.2 0.2 1.0"/>
-  </material>
-  <material name="Orange">
-    <color rgba="1.0 0.423529411765 0.0392156862745 1.0"/>
-  </material>
-  <material name="Blue">
-    <color rgba="0.5 0.7 1.0 1.0"/>
-  </material>
-  <material name="Red">
-    <color rgba="1 0 0 1.0"/>
-  </material>
-  <!-- Flight-hardware look -->
   <material name="BoomWhite">
     <color rgba="0.93 0.93 0.91 1.0"/>
   </material>
@@ -91,7 +71,6 @@ inertia tensor was taken as defined with respect to the link frame.
   </joint>
 
 
-  <!--Manipulator-->
   <!-- Link 1: base Latching End Effector + roll neck -->
   <link name="B1">
 
